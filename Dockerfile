@@ -49,9 +49,9 @@ COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
 
 WORKDIR /app
 
-COPY pyproject.toml README.md ./
+COPY pyproject.toml uv.lock README.md ./
 
-RUN uv sync --no-install-project \
+RUN uv sync --locked --no-install-project \
     && uv run --no-sync invisible-playwright fetch
 
 RUN uv run --no-sync python -c "from invisible_core._geoip_db import ensure_geoip_mmdb; ensure_geoip_mmdb()"
@@ -59,6 +59,6 @@ RUN uv run --no-sync python -c "from invisible_core._geoip_db import ensure_geoi
 COPY src ./src
 COPY tests ./tests
 
-RUN uv sync
+RUN uv sync --locked
 
 ENTRYPOINT ["/app/.venv/bin/usgs-scraper"]

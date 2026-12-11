@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Run unit tests
+        run: |
+          uv sync --locked --dev
+          uv run --no-sync pytest -m "not e2e" -v
+
+  action-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository into subdirectory (simulating external clone)
+        uses: actions/checkout@v4
+        with:
+          path: usgs-scraper
+
+      - name: Run composite action from subdirectory
+        id: scrape
+        uses: ./usgs-scraper
+        with:
+          feed: "2.5_day"
+          format: "json"
+          output: "out/earthquakes.json"
+          seed: "42"
+          dom: "false"
+          detail: "false"
+
+      - name: Verify action outputs and JSON file
+        run: |
+          test -s "${{ steps.scrape.outputs.output-file }}"
+          test "${{ steps.scrape.outputs.count }}" -ge 0
+          python3 -c '
+          import json, os
+          data = json.load(open("out/earthquakes.json", encoding="utf-8"))
+          assert data["feed_id"] == "2.5_day"
+          assert data["seed"] == 42
+          assert data["count"] == int(os.environ["EXPECTED_COUNT"])
+          print("Verified count:", data["count"])
+          '
+        env:
+          EXPECTED_COUNT: ${{ steps.scrape.outputs.count }}
+
+      - name: Verify scripts/run.sh from external caller directory
+        run: |
+          ./usgs-scraper/scripts/run.sh --feed 4.5_week --format csv --no-dom --no-detail --output out/quakes.csv
+          test -s out/quakes.csv
+          head -n 3 out/quakes.csv

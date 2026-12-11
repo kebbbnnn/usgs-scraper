@@ -19,6 +19,53 @@ The USGS Earthquake Map is an Angular single-page application backed by live Geo
 - On **Linux x86_64** or **Windows x86_64**, you can run it natively with `uv`.
 - On **macOS (Apple Silicon / Intel)**, run it inside the provided `linux/amd64` [Dockerfile](Dockerfile) via Docker / OrbStack.
 
+## Using in GitHub Actions (external repo)
+
+You can run `usgs-scraper` from another repository's workflow in two ways on `ubuntu-latest` (`linux/x86_64`):
+
+### Option 1: Clone and invoke as a composite action (`action.yml`)
+
+```yaml
+jobs:
+  scrape-usgs:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone usgs-scraper
+        uses: actions/checkout@v4
+        with:
+          repository: <owner>/usgs-scraper
+          path: usgs-scraper
+
+      - name: Scrape USGS earthquakes
+        id: scrape
+        uses: ./usgs-scraper
+        with:
+          feed: 2.5_day
+          format: json
+          output: data/earthquakes.json
+          seed: 42
+
+      - name: Show summary
+        run: echo "Saved ${{ steps.scrape.outputs.count }} events to ${{ steps.scrape.outputs.output-file }}"
+```
+
+Or reference it directly without a separate checkout step: `uses: <owner>/usgs-scraper@main`.
+
+### Option 2: Clone and run via `scripts/run.sh`
+
+`scripts/run.sh` is self-bootstrapping on Ubuntu/Debian x86_64 runners (`xvfb`, GTK/X11 dependencies, `uv`, `invisible-playwright` Firefox engine, and GeoIP DB) and preserves your current working directory so `--output` writes to your caller repository:
+
+```yaml
+      - name: Clone and run usgs-scraper
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          git clone https://github.com/<owner>/usgs-scraper.git
+          ./usgs-scraper/scripts/run.sh --feed 2.5_day --seed 42 --output data/earthquakes.json
+```
+
+If you prefer Docker in CI or on macOS, `./usgs-scraper/scripts/run-docker.sh --output data/earthquakes.json` also works from any caller working directory.
+
 ## Running with Docker (macOS / cross-platform)
 
 Build the image (pre-fetches and verifies the `invisible-playwright` Firefox engine):

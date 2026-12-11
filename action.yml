@@ -1,0 +1,160 @@
+name: "USGS Earthquake Scraper"
+description: "Scrape live earthquake data from https://earthquake.usgs.gov/earthquakes/map/ using invisible-playwright."
+
+inputs:
+  feed:
+    description: "USGS feed preset (2.5_day, all_day, 4.5_week, 2.5_week, all_week, significant_month, 4.5_month, 2.5_month, all_month)."
+    required: false
+    default: "2.5_day"
+  format:
+    description: "Output serialization format (json or csv)."
+    required: false
+    default: "json"
+  output:
+    description: "Output file path relative to the caller workspace. Prints to stdout when omitted."
+    required: false
+    default: ""
+  seed:
+    description: "Optional deterministic integer fingerprint seed for invisible-playwright."
+    required: false
+    default: ""
+  proxy:
+    description: "Optional proxy URL (e.g. socks5://user:pass@host:port)."
+    required: false
+    default: ""
+  timezone:
+    description: "Optional IANA timezone override (default: auto-derived from egress IP)."
+    required: false
+    default: ""
+  locale:
+    description: "Optional BCP-47 locale override (default: auto)."
+    required: false
+    default: "auto"
+  humanize:
+    description: "Enable humanized Bezier-curve mouse movements (true/false)."
+    required: false
+    default: "true"
+  dom:
+    description: "Collect virtual-scroll DOM event items (true/false)."
+    required: false
+    default: "true"
+  detail:
+    description: "Click the top event to capture its details card (true/false)."
+    required: false
+    default: "true"
+  timeout-ms:
+    description: "Navigation and element wait timeout in milliseconds."
+    required: false
+    default: "60000"
+  cache:
+    description: "Cache uv downloads and the invisible-playwright engine/GeoIP assets (true/false)."
+    required: false
+    default: "true"
+  github-token:
+    description: "GitHub token used when downloading invisible-playwright browser and GeoIP assets."
+    required: false
+    default: ${{ github.token }}
+  extra-args:
+    description: "Optional additional CLI flags passed to usgs-scraper."
+    required: false
+    default: ""
+
+outputs:
+  output-file:
+    description: "Path to the generated output file (when output input is provided)."
+    value: ${{ steps.run.outputs.output-file }}
+  count:
+    description: "Number of earthquakes scraped."
+    value: ${{ steps.run.outputs.count }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Cache uv and invisible-playwright assets
+      if: inputs.cache == 'true'
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cache/uv
+          ~/.cache/invisible-playwright
+        key: usgs-scraper-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(format('{0}/pyproject.toml', github.action_path), format('{0}/uv.lock', github.action_path)) }}
+        restore-keys: |
+          usgs-scraper-${{ runner.os }}-${{ runner.arch }}-
+
+    - name: Set up usgs-scraper environment
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        "${ACTION_PATH}/scripts/setup-linux.sh"
+
+    - name: Run usgs-scraper
+      id: run
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        INPUT_FEED: ${{ inputs.feed }}
+        INPUT_FORMAT: ${{ inputs.format }}
+        INPUT_OUTPUT: ${{ inputs.output }}
+        INPUT_SEED: ${{ inputs.seed }}
+        INPUT_PROXY: ${{ inputs.proxy }}
+        INPUT_TIMEZONE: ${{ inputs.timezone }}
+        INPUT_LOCALE: ${{ inputs.locale }}
+        INPUT_HUMANIZE: ${{ inputs.humanize }}
+        INPUT_DOM: ${{ inputs.dom }}
+        INPUT_DETAIL: ${{ inputs.detail }}
+        INPUT_TIMEOUT_MS: ${{ inputs.timeout-ms }}
+        INPUT_EXTRA_ARGS: ${{ inputs.extra-args }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+      run: |
+        set -euo pipefail
+        export PATH="${HOME}/.local/bin:${HOME}/.cargo/bin:${PATH}"
+
+        args=(
+          --feed "${INPUT_FEED}"
+          --format "${INPUT_FORMAT}"
+          --locale "${INPUT_LOCALE}"
+          --timeout-ms "${INPUT_TIMEOUT_MS}"
+        )
+
+        [[ -n "${INPUT_OUTPUT}" ]] && args+=(--output "${INPUT_OUTPUT}")
+        [[ -n "${INPUT_SEED}" ]] && args+=(--seed "${INPUT_SEED}")
+        [[ -n "${INPUT_PROXY}" ]] && args+=(--proxy "${INPUT_PROXY}")
+        [[ -n "${INPUT_TIMEZONE}" ]] && args+=(--timezone "${INPUT_TIMEZONE}")
+        [[ "${INPUT_HUMANIZE,,}" == "false" ]] && args+=(--no-humanize)
+        [[ "${INPUT_DOM,,}" == "false" ]] && args+=(--no-dom)
+        [[ "${INPUT_DETAIL,,}" == "false" ]] && args+=(--no-detail)
+
+        if [[ -n "${INPUT_EXTRA_ARGS}" ]]; then
+          while IFS= read -r token; do
+            [[ -n "${token}" ]] && args+=("${token}")
+          done < <(uv run --project "${ACTION_PATH}" --no-sync python -c \
+            'import os, shlex; print("\n".join(shlex.split(os.environ["INPUT_EXTRA_ARGS"])))')
+        fi
+
+        tmp_out="$(mktemp)"
+        trap 'rm -f "${tmp_out}"' EXIT
+
+        if [[ -n "${INPUT_OUTPUT}" ]]; then
+          uv run --project "${ACTION_PATH}" --no-sync usgs-scraper "${args[@]}"
+          echo "output-file=${INPUT_OUTPUT}" >> "${GITHUB_OUTPUT}"
+          target_file="${INPUT_OUTPUT}"
+        else
+          uv run --project "${ACTION_PATH}" --no-sync usgs-scraper "${args[@]}" > "${tmp_out}"
+          cat "${tmp_out}"
+          target_file="${tmp_out}"
+        fi
+
+        count="$(TARGET_FILE="${target_file}" uv run --project "${ACTION_PATH}" --no-sync python -c '
+        import csv, json, os
+        path = os.environ["TARGET_FILE"]
+        fmt = os.environ["INPUT_FORMAT"]
+        if fmt == "csv":
+            with open(path, newline="", encoding="utf-8") as fh:
+                print(sum(1 for _ in csv.DictReader(fh)))
+        else:
+            with open(path, encoding="utf-8") as fh:
+                print(json.load(fh)["count"])
+        ')"
+        echo "count=${count}" >> "${GITHUB_OUTPUT}"
