@@ -547,6 +547,7 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "invisible-playwright" },
+    { name = "requests" },
 ]
 
 [package.dev-dependencies]
@@ -555,7 +556,10 @@ dev = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "invisible-playwright", specifier = ">=0.62.0" }]
+requires-dist = [
+    { name = "invisible-playwright", specifier = ">=0.62.0" },
+    { name = "requests", specifier = ">=2.32.0" },
+]
 
 [package.metadata.requires-dev]
 dev = [{ name = "pytest", specifier = ">=8.0" }]

@@ -1,0 +1,353 @@
+"""Unit tests for Turso HTTP pipeline persistence and duplicate overwriting."""
+from __future__ import annotations
+
+import json
+import math
+import sqlite3
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+
+import pytest
+
+from usgs_scraper.models import (
+    DomEventSummary,
+    EarthquakeRecord,
+    FeedMetadata,
+    ScrapeResult,
+)
+from usgs_scraper.turso import (
+    TursoConfig,
+    TursoError,
+    TursoStore,
+    encode_hrana_arg,
+    normalize_turso_pipeline_url,
+)
+
+
+def _decode_hrana_arg(arg: dict[str, Any]) -> Any:
+    arg_type = arg["type"]
+    if arg_type == "null":
+        return None
+    if arg_type == "integer":
+        return int(arg["value"])
+    if arg_type == "float":
+        return float(arg["value"])
+    if arg_type == "text":
+        return str(arg["value"])
+    raise ValueError(f"Unexpected Hrana arg type: {arg_type}")
+
+
+class _LocalHranaServer:
+    """Minimal local /v2/pipeline HTTP server backed by an in-memory SQLite DB."""
+
+    def __init__(self, *, required_token: str | None = None, fail_status: int | None = None) -> None:
+        self.conn = sqlite3.connect(":memory:", check_same_thread=False)
+        self.lock = threading.Lock()
+        self.required_token = required_token
+        self.fail_status = fail_status
+        self.requests_seen: list[dict[str, Any]] = []
+        self.auth_headers: list[str | None] = []
+
+        parent = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                if self.path != "/v2/pipeline":
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+
+                auth = self.headers.get("Authorization")
+                parent.auth_headers.append(auth)
+
+                length = int(self.headers.get("Content-Length", "0"))
+                raw_body = self.rfile.read(length) if length > 0 else b"{}"
+
+                if parent.fail_status is not None:
+                    msg = b"Unauthorized"
+                    self.send_response(parent.fail_status)
+                    self.send_header("Content-Length", str(len(msg)))
+                    self.end_headers()
+                    self.wfile.write(msg)
+                    return
+
+                if parent.required_token and auth != f"Bearer {parent.required_token}":
+                    msg = b"Unauthorized"
+                    self.send_response(401)
+                    self.send_header("Content-Length", str(len(msg)))
+                    self.end_headers()
+                    self.wfile.write(msg)
+                    return
+
+                body = json.loads(raw_body.decode("utf-8"))
+                parent.requests_seen.append(body)
+
+                results: list[dict[str, Any]] = []
+                with parent.lock:
+                    for req in body.get("requests", []):
+                        req_type = req.get("type")
+                        if req_type == "close":
+                            results.append({"type": "ok", "response": {"type": "close"}})
+                            continue
+                        if req_type == "execute":
+                            stmt = req["stmt"]
+                            sql = stmt["sql"]
+                            args = [_decode_hrana_arg(a) for a in stmt.get("args", [])]
+                            try:
+                                parent.conn.execute(sql, args)
+                                results.append(
+                                    {
+                                        "type": "ok",
+                                        "response": {
+                                            "type": "execute",
+                                            "result": {"cols": [], "rows": []},
+                                        },
+                                    }
+                                )
+                            except sqlite3.Error as exc:
+                                results.append(
+                                    {
+                                        "type": "error",
+                                        "error": {"message": str(exc), "code": "SQLITE_ERROR"},
+                                    }
+                                )
+
+                payload = json.dumps({"results": results}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+
+    @property
+    def url(self) -> str:
+        host, port = self._server.server_address
+        return f"http://{host}:{port}"
+
+    def __enter__(self) -> _LocalHranaServer:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self.conn.close()
+
+
+def _make_record(
+    event_id: str,
+    *,
+    magnitude: float = 3.5,
+    place: str = "10 km N of Sample",
+    status: str = "automatic",
+    updated_ms: int = 1700000000000,
+) -> EarthquakeRecord:
+    return EarthquakeRecord(
+        id=event_id,
+        title=f"M {magnitude} - {place}",
+        place=place,
+        magnitude=magnitude,
+        mag_type="ml",
+        time_ms=1700000000000,
+        time_iso="2023-11-14T22:13:20+00:00",
+        updated_ms=updated_ms,
+        updated_iso="2023-11-14T22:13:20+00:00",
+        longitude=-120.5,
+        latitude=37.25,
+        depth_km=10.0,
+        url=f"https://earthquake.usgs.gov/earthquakes/eventpage/{event_id}",
+        detail_url=f"https://earthquake.usgs.gov/earthquakes/feed/v1.0/detail/{event_id}.geojson",
+        status=status,
+        tsunami=0,
+        significance=200,
+        felt=None,
+        cdi=None,
+        mmi=None,
+        alert=None,
+        net="us",
+        code=event_id,
+        ids=f",{event_id},",
+        sources=",us,",
+        types=",origin,",
+        nst=20,
+        dmin=0.5,
+        rms=0.3,
+        gap=55.0,
+        event_type="earthquake",
+    )
+
+
+def _make_result(
+    *,
+    feed_id: str = "2.5_day",
+    scraped_at_iso: str = "2026-12-11T10:00:00+00:00",
+    earthquakes: tuple[EarthquakeRecord, ...] = (),
+    dom_events: tuple[DomEventSummary, ...] = (),
+    selected_detail: dict[str, Any] | None = None,
+) -> ScrapeResult:
+    return ScrapeResult(
+        source_url="https://earthquake.usgs.gov/earthquakes/map/",
+        scraped_at_iso=scraped_at_iso,
+        seed=42,
+        feed_id=feed_id,
+        feed_url=f"https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/{feed_id}.geojson",
+        metadata=FeedMetadata(
+            title="USGS Earthquakes",
+            url=f"https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/{feed_id}.geojson",
+            api="2.8.2",
+            status=200,
+            count=len(earthquakes),
+            generated_ms=1700000200000,
+            generated_iso="2023-11-14T22:16:40+00:00",
+            bbox=(-150.0, -20.0, 1.0, 150.0, 60.0, 300.0),
+        ),
+        earthquakes=earthquakes,
+        dom_events=dom_events,
+        selected_detail=selected_detail,
+    )
+
+
+def test_normalize_turso_pipeline_url_supports_turso_schemes() -> None:
+    assert normalize_turso_pipeline_url("libsql://quakes-org.turso.io") == (
+        "https://quakes-org.turso.io/v2/pipeline"
+    )
+    assert normalize_turso_pipeline_url("https://quakes-org.turso.io/") == (
+        "https://quakes-org.turso.io/v2/pipeline"
+    )
+    assert normalize_turso_pipeline_url("http://127.0.0.1:8080") == (
+        "http://127.0.0.1:8080/v2/pipeline"
+    )
+    assert normalize_turso_pipeline_url("https://quakes-org.turso.io/v2/pipeline") == (
+        "https://quakes-org.turso.io/v2/pipeline"
+    )
+
+
+def test_normalize_turso_pipeline_url_rejects_invalid_values() -> None:
+    with pytest.raises(ValueError, match="must not be empty"):
+        normalize_turso_pipeline_url("   ")
+    with pytest.raises(ValueError, match="Unsupported Turso database URL"):
+        normalize_turso_pipeline_url("ftp://example.com/db")
+
+
+def test_encode_hrana_arg_encodes_supported_types() -> None:
+    assert encode_hrana_arg(None) == {"type": "null"}
+    assert encode_hrana_arg(True) == {"type": "integer", "value": "1"}
+    assert encode_hrana_arg(False) == {"type": "integer", "value": "0"}
+    assert encode_hrana_arg(42) == {"type": "integer", "value": "42"}
+    assert encode_hrana_arg(4.25) == {"type": "float", "value": 4.25}
+    assert encode_hrana_arg(math.nan) == {"type": "null"}
+    assert encode_hrana_arg("us7000") == {"type": "text", "value": "us7000"}
+
+    with pytest.raises(TypeError, match="Unsupported SQL parameter type"):
+        encode_hrana_arg(["bad"])
+
+
+def test_turso_store_inserts_and_overwrites_duplicates() -> None:
+    with _LocalHranaServer(required_token="secret-token") as server:
+        store = TursoStore(TursoConfig(url=server.url, auth_token="secret-token"))
+
+        first_run = _make_result(
+            scraped_at_iso="2026-12-11T10:00:00+00:00",
+            earthquakes=(
+                _make_record("eq1", magnitude=3.2, status="automatic", updated_ms=100),
+                _make_record("eq2", magnitude=4.1, status="automatic", updated_ms=100),
+            ),
+            dom_events=(
+                DomEventSummary(
+                    callout="3.2",
+                    title="10 km N of Sample",
+                    time_text="2026-12-11 09:50:00 (UTC)",
+                    aside="10.0 km",
+                    is_significant=False,
+                ),
+            ),
+            selected_detail={"heading": "M 4.1", "event_page_path": "/earthquakes/eventpage/eq2", "rows": []},
+        )
+        summary1 = store.save_result(first_run)
+        assert summary1.earthquakes_written == 2
+        assert summary1.dom_events_written == 1
+
+        # Second run contains duplicate eq2 with revised values + brand new eq3.
+        second_run = _make_result(
+            scraped_at_iso="2026-12-11T11:00:00+00:00",
+            earthquakes=(
+                _make_record("eq2", magnitude=4.7, status="reviewed", updated_ms=200),
+                _make_record("eq3", magnitude=2.9, status="automatic", updated_ms=200),
+            ),
+            dom_events=(
+                DomEventSummary(
+                    callout="4.7",
+                    title="10 km N of Sample",
+                    time_text="2026-12-11 09:50:00 (UTC)",
+                    aside="12.5 km",
+                    is_significant=True,
+                ),
+            ),
+            selected_detail={"heading": "M 4.7", "event_page_path": "/earthquakes/eventpage/eq2", "rows": ["reviewed"]},
+        )
+        summary2 = store.save_result(second_run)
+        assert summary2.earthquakes_written == 2
+
+        rows = server.conn.execute(
+            "SELECT id, magnitude, status, updated_ms, scraped_at_iso FROM earthquakes ORDER BY id"
+        ).fetchall()
+        assert rows == [
+            ("eq1", 3.2, "automatic", 100, "2026-12-11T10:00:00+00:00"),
+            ("eq2", 4.7, "reviewed", 200, "2026-12-11T11:00:00+00:00"),
+            ("eq3", 2.9, "automatic", 200, "2026-12-11T11:00:00+00:00"),
+        ]
+
+        dom_rows = server.conn.execute(
+            "SELECT callout, aside, is_significant, scraped_at_iso FROM dom_events"
+        ).fetchall()
+        assert dom_rows == [("4.7", "12.5 km", 1, "2026-12-11T11:00:00+00:00")]
+
+        feed_rows = server.conn.execute(
+            "SELECT feed_id, scraped_at_iso, selected_detail_json FROM scrape_feeds"
+        ).fetchall()
+        assert len(feed_rows) == 1
+        assert feed_rows[0][0] == "2.5_day"
+        assert feed_rows[0][1] == "2026-12-11T11:00:00+00:00"
+        assert json.loads(feed_rows[0][2])["heading"] == "M 4.7"
+        assert all(header == "Bearer secret-token" for header in server.auth_headers)
+
+
+def test_turso_store_chunks_large_batches_and_handles_empty_records() -> None:
+    with _LocalHranaServer() as server:
+        store = TursoStore(
+            TursoConfig(
+                url=server.url,
+                batch_size=5,
+                max_statements_per_request=2,
+            )
+        )
+
+        # Empty earthquakes/dom_events still persists feed metadata cleanly.
+        store.save_result(_make_result(feed_id="significant_month"))
+        assert server.conn.execute("SELECT COUNT(*) FROM earthquakes").fetchone()[0] == 0
+        assert server.conn.execute("SELECT COUNT(*) FROM scrape_feeds").fetchone()[0] == 1
+
+        records = tuple(_make_record(f"eq-{i:03d}") for i in range(23))
+        store.save_result(_make_result(feed_id="all_week", earthquakes=records))
+        assert server.conn.execute("SELECT COUNT(*) FROM earthquakes").fetchone()[0] == 23
+        assert server.conn.execute("SELECT COUNT(*) FROM scrape_feeds").fetchone()[0] == 2
+        assert all(header is None for header in server.auth_headers)
+
+
+def test_turso_store_raises_turso_error_on_http_and_sql_failures() -> None:
+    with _LocalHranaServer(fail_status=401) as server:
+        store = TursoStore(TursoConfig(url=server.url))
+        with pytest.raises(TursoError, match="TURSO_AUTH_TOKEN"):
+            store.save_result(_make_result())
+
+    with _LocalHranaServer() as server:
+        store = TursoStore(TursoConfig(url=server.url))
+        with pytest.raises(TursoError, match="Turso SQL execution error"):
+            store._execute_pipeline([("SELECT * FROM nonexistent_table", [])])

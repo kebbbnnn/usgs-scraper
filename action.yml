@@ -54,6 +54,14 @@ inputs:
     description: "GitHub token used when downloading invisible-playwright browser and GeoIP assets."
     required: false
     default: ${{ github.token }}
+  turso-url:
+    description: "Optional Turso database URL (libsql://... or https://...) to persist scraped data."
+    required: false
+    default: ""
+  turso-auth-token:
+    description: "Optional Turso auth token used with turso-url."
+    required: false
+    default: ""
   extra-args:
     description: "Optional additional CLI flags passed to usgs-scraper."
     required: false
@@ -105,11 +113,16 @@ runs:
         INPUT_DOM: ${{ inputs.dom }}
         INPUT_DETAIL: ${{ inputs.detail }}
         INPUT_TIMEOUT_MS: ${{ inputs.timeout-ms }}
+        INPUT_TURSO_URL: ${{ inputs.turso-url }}
+        INPUT_TURSO_AUTH_TOKEN: ${{ inputs.turso-auth-token }}
         INPUT_EXTRA_ARGS: ${{ inputs.extra-args }}
         GITHUB_TOKEN: ${{ inputs.github-token }}
       run: |
         set -euo pipefail
         export PATH="${HOME}/.local/bin:${HOME}/.cargo/bin:${PATH}"
+
+        [[ -n "${INPUT_TURSO_URL}" ]] && export TURSO_DATABASE_URL="${INPUT_TURSO_URL}"
+        [[ -n "${INPUT_TURSO_AUTH_TOKEN}" ]] && export TURSO_AUTH_TOKEN="${INPUT_TURSO_AUTH_TOKEN}"
 
         args=(
           --feed "${INPUT_FEED}"

@@ -2,6 +2,7 @@
 from .feeds import DEFAULT_FEED_ID, FEED_PRESETS, FeedPreset, resolve_feed_preset
 from .models import DomEventSummary, EarthquakeRecord, FeedMetadata, ScrapeResult
 from .scraper import ScrapeConfig, UsgsEarthquakeScraper
+from .turso import TursoConfig, TursoError, TursoSaveSummary, TursoStore
 
 __all__ = [
     "DEFAULT_FEED_ID",
@@ -12,6 +13,10 @@ __all__ = [
     "FeedPreset",
     "ScrapeConfig",
     "ScrapeResult",
+    "TursoConfig",
+    "TursoError",
+    "TursoSaveSummary",
+    "TursoStore",
     "UsgsEarthquakeScraper",
     "resolve_feed_preset",
 ]

@@ -30,4 +30,12 @@ if [[ -n "${GITHUB_TOKEN:-}" ]]; then
   DOCKER_ARGS+=(-e GITHUB_TOKEN)
 fi
 
+if [[ -n "${TURSO_DATABASE_URL:-}" ]]; then
+  DOCKER_ARGS+=(-e TURSO_DATABASE_URL)
+fi
+
+if [[ -n "${TURSO_AUTH_TOKEN:-}" ]]; then
+  DOCKER_ARGS+=(-e TURSO_AUTH_TOKEN)
+fi
+
 exec docker run "${DOCKER_ARGS[@]}" "${IMAGE_TAG}" "$@"

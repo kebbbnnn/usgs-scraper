@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 from typing import Sequence
@@ -10,6 +11,7 @@ from urllib.parse import unquote, urlsplit
 from .feeds import DEFAULT_FEED_ID, FEED_PRESETS
 from .parser import serialize_csv, serialize_json
 from .scraper import ScrapeConfig, UsgsEarthquakeScraper
+from .turso import TursoConfig, TursoStore
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -86,6 +88,22 @@ def build_parser() -> argparse.ArgumentParser:
         default=60_000,
         help="Navigation and element wait timeout in milliseconds (default: 60000).",
     )
+    parser.add_argument(
+        "--turso-url",
+        default=None,
+        help=(
+            "Optional Turso database URL (libsql://... or https://...). "
+            "Defaults to TURSO_DATABASE_URL when set."
+        ),
+    )
+    parser.add_argument(
+        "--turso-auth-token",
+        default=None,
+        help=(
+            "Optional Turso auth token. "
+            "Defaults to TURSO_AUTH_TOKEN when set."
+        ),
+    )
     return parser
 
 
@@ -106,10 +124,30 @@ def _parse_proxy(raw_proxy: str | None) -> dict[str, str] | None:
     return proxy
 
 
+def _resolve_turso_config(
+    raw_url: str | None,
+    raw_token: str | None,
+) -> TursoConfig | None:
+    url = (raw_url if raw_url is not None else os.environ.get("TURSO_DATABASE_URL") or "").strip()
+    token = (raw_token if raw_token is not None else os.environ.get("TURSO_AUTH_TOKEN") or "").strip()
+    if not url:
+        if token:
+            raise ValueError(
+                "Turso auth token was provided without --turso-url or TURSO_DATABASE_URL."
+            )
+        return None
+    return TursoConfig(url=url, auth_token=token or None)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint."""
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    try:
+        turso_config = _resolve_turso_config(args.turso_url, args.turso_auth_token)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     config = ScrapeConfig(
         feed_id=args.feed,
@@ -126,6 +164,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     scraper = UsgsEarthquakeScraper(config)
     result = scraper.scrape()
+
+    if turso_config is not None:
+        summary = TursoStore(turso_config).save_result(result)
+        print(
+            f"Saved {summary.earthquakes_written} earthquakes "
+            f"(DOM observed: {summary.dom_events_written}) to Turso "
+            f"(feed: {summary.feed_id})",
+            file=sys.stderr,
+        )
 
     rendered = (
         serialize_csv(result.earthquakes)

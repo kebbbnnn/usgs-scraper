@@ -106,6 +106,31 @@ uv run usgs-scraper --feed 2.5_day --seed 42 --output output/earthquakes.json
 - `--timezone`: IANA timezone override (default: auto-derived from egress IP)
 - `--locale`: BCP-47 locale override (default: `auto`)
 - `--headed`, `--no-humanize`, `--no-dom`, `--no-detail`, `--timeout-ms`
+- `--turso-url`: Turso (`turso.tech`) database URL (`libsql://...` or `https://...`); defaults to `TURSO_DATABASE_URL`
+- `--turso-auth-token`: Turso auth token; defaults to `TURSO_AUTH_TOKEN`
+
+## Saving to Turso (`turso.tech`)
+
+Set `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN` (or pass `--turso-url` and `--turso-auth-token`) to automatically upsert scraped results into Turso:
+
+```bash
+export TURSO_DATABASE_URL="libsql://your-db-your-org.turso.io"
+export TURSO_AUTH_TOKEN="your-auth-token"
+uv run usgs-scraper --feed 2.5_day
+```
+
+Or with Docker (`scripts/run-docker.sh` forwards `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN` automatically):
+
+```bash
+TURSO_DATABASE_URL="libsql://your-db-your-org.turso.io" \
+TURSO_AUTH_TOKEN="your-auth-token" \
+./scripts/run-docker.sh --feed 2.5_day
+```
+
+Three tables are created automatically if missing, using `ON CONFLICT ... DO UPDATE` so duplicate records from previous runs are overwritten with the latest scraped values:
+- `earthquakes` (primary key: `id`)
+- `scrape_feeds` (primary key: `feed_id`)
+- `dom_events` (primary key: `(feed_id, title, time_text)`)
 
 ## Tests
 
