@@ -141,7 +141,7 @@ TURSO_AUTH_TOKEN="your-auth-token" \
 ./scripts/run-docker.sh --feed 2.5_day
 ```
 
-Three tables are created automatically if missing, using `ON CONFLICT ... DO UPDATE` so duplicate records from previous runs are overwritten with the latest scraped values:
+Three tables are created automatically if missing, using `ON CONFLICT ... DO UPDATE` plus cross-source/bulletin deduplication (reconciling overlapping USGS and PHIVOLCS events and superseded PHIVOLCS bulletin revisions while merging `ids` and `sources` provenance):
 - `earthquakes` (primary key: `id`)
 - `scrape_feeds` (primary key: `feed_id`)
 - `dom_events` (primary key: `(feed_id, title, time_text)`)

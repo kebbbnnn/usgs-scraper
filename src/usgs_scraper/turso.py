@@ -10,12 +10,19 @@ from urllib.parse import urlsplit, urlunsplit
 
 import requests
 
+from .dedup import (
+    CROSS_SOURCE_TIME_WINDOW_MS,
+    TaggedRecord,
+    deduplicate_tagged_records,
+    reconcile_with_existing,
+)
 from .models import DomEventSummary, EarthquakeRecord, ScrapeResult
 
 _SQLITE_SAFE_BIND_PARAMS = 900
 _DEFAULT_BATCH_SIZE = 25
 _DEFAULT_MAX_STATEMENTS_PER_REQUEST = 20
 _DEFAULT_TIMEOUT_S = 30.0
+_TIME_WINDOW_COALESCE_GAP_MS = 3_600_000
 
 _SCHEME_MAP: dict[str, str] = {
     "libsql": "https",
@@ -154,6 +161,8 @@ _EARTHQUAKE_COLUMNS: tuple[str, ...] = (
     "feed_id",
     "scraped_at_iso",
 )
+
+_EARTHQUAKE_RECORD_COLUMNS: tuple[str, ...] = _EARTHQUAKE_COLUMNS[:-2]
 
 _DOM_EVENT_COLUMNS: tuple[str, ...] = (
     "feed_id",
@@ -336,9 +345,72 @@ def _dom_event_row(
     )
 
 
+def _decode_hrana_cell(cell: dict[str, Any]) -> Any:
+    cell_type = cell.get("type")
+    if cell_type == "null":
+        return None
+    if cell_type == "integer":
+        return int(cell["value"])
+    if cell_type == "float":
+        return float(cell["value"])
+    if cell_type == "text":
+        return str(cell["value"])
+    return cell.get("value")
+
+
+def _extract_hrana_rows(result_item: dict[str, Any]) -> list[tuple[Any, ...]]:
+    response = result_item.get("response") or {}
+    result_obj = response.get("result") or {}
+    raw_rows = result_obj.get("rows")
+    if not isinstance(raw_rows, list):
+        return []
+    decoded: list[tuple[Any, ...]] = []
+    for raw_row in raw_rows:
+        if isinstance(raw_row, list):
+            decoded.append(tuple(_decode_hrana_cell(cell) for cell in raw_row))
+    return decoded
+
+
+def _build_time_windows(
+    records: Sequence[EarthquakeRecord],
+    margin_ms: int,
+) -> list[tuple[int, int]]:
+    times = sorted(rec.time_ms for rec in records if rec.time_ms is not None)
+    if not times:
+        return []
+    windows: list[tuple[int, int]] = []
+    cur_start = times[0] - margin_ms
+    cur_end = times[0] + margin_ms
+    for t in times[1:]:
+        start = t - margin_ms
+        end = t + margin_ms
+        if start <= cur_end + _TIME_WINDOW_COALESCE_GAP_MS:
+            cur_end = max(cur_end, end)
+        else:
+            windows.append((cur_start, cur_end))
+            cur_start, cur_end = start, end
+    windows.append((cur_start, cur_end))
+    return windows
+
+
 def _chunked(items: Sequence[Any], size: int) -> Iterator[Sequence[Any]]:
     for start in range(0, len(items), size):
         yield items[start : start + size]
+
+
+def _chunk_transactional_statements(
+    statements: Sequence[tuple[str, list[Any], bool]],
+    max_per_request: int,
+) -> Iterator[list[tuple[str, list[Any]]]]:
+    """Chunk statements while keeping preceding DELETEs in the same chunk as following writes."""
+    idx = 0
+    total = len(statements)
+    while idx < total:
+        end = min(total, idx + max_per_request)
+        if end < total and end - idx >= 2 and statements[end - 1][2]:
+            end -= 1
+        yield [(sql, args) for sql, args, _ in statements[idx:end]]
+        idx = end
 
 
 def _build_upsert_statements(
@@ -396,82 +468,149 @@ class TursoStore:
         return self.save_results([result])[0]
 
     def save_results(self, results: Sequence[ScrapeResult]) -> tuple[TursoSaveSummary, ...]:
-        """Ensure schema and upsert multiple ScrapeResult payloads into Turso."""
+        """Ensure schema and upsert deduplicated ScrapeResult payloads into Turso."""
         if not results:
             return ()
 
         self.ensure_schema()
 
-        statements: list[tuple[str, list[Any]]] = []
-        summaries: list[TursoSaveSummary] = []
-        for result in results:
-            res_statements, summary = self._build_result_statements(result)
-            statements.extend(res_statements)
-            summaries.append(summary)
+        tagged = [
+            TaggedRecord(record=eq, owner_index=idx)
+            for idx, res in enumerate(results)
+            for eq in res.earthquakes
+        ]
+        deduped_incoming = deduplicate_tagged_records(tagged)
+        existing_db = (
+            self._fetch_candidate_earthquakes([item.record for item in deduped_incoming])
+            if deduped_incoming
+            else ()
+        )
+        plan = reconcile_with_existing(deduped_incoming, existing_db)
 
-        for chunk in _chunked(statements, self._config.max_statements_per_request):
-            transactional_batch = [("BEGIN IMMEDIATE", []), *chunk, ("COMMIT", [])]
-            self._execute_pipeline(transactional_batch)
+        eq_rows_by_owner: dict[int, list[tuple[Any, ...]]] = {}
+        eq_written_counts = [0] * len(results)
+        for item in plan.records_to_upsert:
+            res = results[item.owner_index]
+            eq_rows_by_owner.setdefault(item.owner_index, []).append(
+                _earthquake_row(
+                    item.record,
+                    feed_id=res.feed_id,
+                    scraped_at_iso=res.scraped_at_iso,
+                )
+            )
+            eq_written_counts[item.owner_index] += 1
 
-        return tuple(summaries)
-
-    def _build_result_statements(
-        self,
-        result: ScrapeResult,
-    ) -> tuple[list[tuple[str, list[Any]]], TursoSaveSummary]:
-        statements: list[tuple[str, list[Any]]] = []
-        statements.extend(
-            _build_upsert_statements(
+        # Each entry is (sql, args, keep_with_next) so DELETEs stay atomic with upserts.
+        statements: list[tuple[str, list[Any], bool]] = []
+        for res in results:
+            for sql, args in _build_upsert_statements(
                 table="scrape_feeds",
                 columns=_FEED_COLUMNS,
                 conflict_columns=("feed_id",),
-                rows=[_feed_row(result)],
+                rows=[_feed_row(res)],
                 batch_size=1,
-            )
-        )
+            ):
+                statements.append((sql, args, False))
 
-        earthquake_rows = [
-            _earthquake_row(
-                record,
-                feed_id=result.feed_id,
-                scraped_at_iso=result.scraped_at_iso,
+        for id_chunk in _chunked(plan.superseded_ids, _SQLITE_SAFE_BIND_PARAMS):
+            placeholders = ", ".join("?" for _ in id_chunk)
+            statements.append(
+                (f"DELETE FROM earthquakes WHERE id IN ({placeholders})", list(id_chunk), True)
             )
-            for record in result.earthquakes
-        ]
-        statements.extend(
-            _build_upsert_statements(
+
+        for owner_idx in sorted(eq_rows_by_owner):
+            for sql, args in _build_upsert_statements(
                 table="earthquakes",
                 columns=_EARTHQUAKE_COLUMNS,
                 conflict_columns=("id",),
-                rows=earthquake_rows,
+                rows=eq_rows_by_owner[owner_idx],
                 batch_size=self._config.batch_size,
-            )
-        )
+            ):
+                statements.append((sql, args, False))
 
-        dom_rows = [
-            _dom_event_row(
-                item,
-                feed_id=result.feed_id,
-                scraped_at_iso=result.scraped_at_iso,
+        for existing_id, new_ids, new_sources in plan.existing_updates:
+            statements.append(
+                (
+                    "UPDATE earthquakes SET ids = ?, sources = ? WHERE id = ?",
+                    [new_ids, new_sources, existing_id],
+                    False,
+                )
             )
-            for item in result.dom_events
-        ]
-        statements.extend(
-            _build_upsert_statements(
+
+        for res in results:
+            dom_rows = [
+                _dom_event_row(
+                    item,
+                    feed_id=res.feed_id,
+                    scraped_at_iso=res.scraped_at_iso,
+                )
+                for item in res.dom_events
+            ]
+            for sql, args in _build_upsert_statements(
                 table="dom_events",
                 columns=_DOM_EVENT_COLUMNS,
                 conflict_columns=("feed_id", "title", "time_text"),
                 rows=dom_rows,
                 batch_size=self._config.batch_size,
+            ):
+                statements.append((sql, args, False))
+
+        for chunk in _chunk_transactional_statements(
+            statements, self._config.max_statements_per_request
+        ):
+            transactional_batch = [("BEGIN IMMEDIATE", []), *chunk, ("COMMIT", [])]
+            self._execute_pipeline(transactional_batch)
+
+        return tuple(
+            TursoSaveSummary(
+                feed_id=res.feed_id,
+                earthquakes_written=eq_written_counts[idx],
+                dom_events_written=len(res.dom_events),
             )
+            for idx, res in enumerate(results)
         )
 
-        summary = TursoSaveSummary(
-            feed_id=result.feed_id,
-            earthquakes_written=len(earthquake_rows),
-            dom_events_written=len(dom_rows),
-        )
-        return statements, summary
+    def _fetch_candidate_earthquakes(
+        self,
+        records: Sequence[EarthquakeRecord],
+    ) -> tuple[EarthquakeRecord, ...]:
+        """Query existing earthquakes overlapping incoming IDs or time windows."""
+        if not records:
+            return ()
+
+        col_list = ", ".join(_EARTHQUAKE_RECORD_COLUMNS)
+        select_queries: list[tuple[str, list[Any]]] = []
+
+        windows = _build_time_windows(records, CROSS_SOURCE_TIME_WINDOW_MS)
+        max_windows_per_stmt = max(1, _SQLITE_SAFE_BIND_PARAMS // 2)
+        for window_chunk in _chunked(windows, max_windows_per_stmt):
+            clauses = " OR ".join("(time_ms BETWEEN ? AND ?)" for _ in window_chunk)
+            args = [bound for start, end in window_chunk for bound in (start, end)]
+            select_queries.append((f"SELECT {col_list} FROM earthquakes WHERE {clauses}", args))
+
+        all_ids = list(dict.fromkeys(rec.id for rec in records if rec.id))
+        for id_chunk in _chunked(all_ids, _SQLITE_SAFE_BIND_PARAMS):
+            placeholders = ", ".join("?" for _ in id_chunk)
+            select_queries.append(
+                (f"SELECT {col_list} FROM earthquakes WHERE id IN ({placeholders})", list(id_chunk))
+            )
+
+        if not select_queries:
+            return ()
+
+        seen_ids: set[str] = set()
+        candidates: list[EarthquakeRecord] = []
+        for query_chunk in _chunked(select_queries, self._config.max_statements_per_request):
+            results = self._execute_pipeline(query_chunk)
+            for item in results:
+                for row in _extract_hrana_rows(item):
+                    if len(row) != len(_EARTHQUAKE_RECORD_COLUMNS):
+                        continue
+                    record = EarthquakeRecord(*row)
+                    if record.id not in seen_ids:
+                        seen_ids.add(record.id)
+                        candidates.append(record)
+        return tuple(candidates)
 
     @contextmanager
     def _borrow_session(self) -> Iterator[requests.Session]:
@@ -481,9 +620,12 @@ class TursoStore:
         with requests.Session() as session:
             yield session
 
-    def _execute_pipeline(self, statements: Sequence[tuple[str, Sequence[Any]]]) -> None:
+    def _execute_pipeline(
+        self,
+        statements: Sequence[tuple[str, Sequence[Any]]],
+    ) -> list[dict[str, Any]]:
         if not statements:
-            return
+            return []
 
         requests_payload: list[dict[str, Any]] = [
             {
@@ -539,3 +681,5 @@ class TursoStore:
                 code = err.get("code")
                 detail = f"[{code}] {message}" if code else message
                 raise TursoError(f"Turso SQL execution error at step {idx}: {detail}")
+
+        return results[: len(statements)]

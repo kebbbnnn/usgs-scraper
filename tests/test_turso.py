@@ -95,13 +95,22 @@ class _LocalHranaServer:
                             sql = stmt["sql"]
                             args = [_decode_hrana_arg(a) for a in stmt.get("args", [])]
                             try:
-                                parent.conn.execute(sql, args)
+                                cursor = parent.conn.execute(sql, args)
+                                if cursor.description:
+                                    cols = [{"name": col[0]} for col in cursor.description]
+                                    rows = [
+                                        [encode_hrana_arg(cell) for cell in row]
+                                        for row in cursor.fetchall()
+                                    ]
+                                else:
+                                    cols = []
+                                    rows = []
                                 results.append(
                                     {
                                         "type": "ok",
                                         "response": {
                                             "type": "execute",
-                                            "result": {"cols": [], "rows": []},
+                                            "result": {"cols": cols, "rows": rows},
                                         },
                                     }
                                 )
@@ -147,7 +156,14 @@ def _make_record(
     magnitude: float = 3.5,
     place: str = "10 km N of Sample",
     status: str = "automatic",
-    updated_ms: int = 1700000000000,
+    time_ms: int = 1700000000000,
+    updated_ms: int | None = 1700000000000,
+    latitude: float = 37.25,
+    longitude: float = -120.5,
+    depth_km: float = 10.0,
+    net: str = "us",
+    ids: str | None = None,
+    sources: str | None = None,
 ) -> EarthquakeRecord:
     return EarthquakeRecord(
         id=event_id,
@@ -155,13 +171,13 @@ def _make_record(
         place=place,
         magnitude=magnitude,
         mag_type="ml",
-        time_ms=1700000000000,
+        time_ms=time_ms,
         time_iso="2023-11-14T22:13:20+00:00",
         updated_ms=updated_ms,
-        updated_iso="2023-11-14T22:13:20+00:00",
-        longitude=-120.5,
-        latitude=37.25,
-        depth_km=10.0,
+        updated_iso="2023-11-14T22:13:20+00:00" if updated_ms is not None else None,
+        longitude=longitude,
+        latitude=latitude,
+        depth_km=depth_km,
         url=f"https://earthquake.usgs.gov/earthquakes/eventpage/{event_id}",
         detail_url=f"https://earthquake.usgs.gov/earthquakes/feed/v1.0/detail/{event_id}.geojson",
         status=status,
@@ -171,10 +187,10 @@ def _make_record(
         cdi=None,
         mmi=None,
         alert=None,
-        net="us",
+        net=net,
         code=event_id,
-        ids=f",{event_id},",
-        sources=",us,",
+        ids=ids if ids is not None else f",{event_id},",
+        sources=sources if sources is not None else f",{net},",
         types=",origin,",
         nst=20,
         dmin=0.5,
@@ -334,7 +350,14 @@ def test_turso_store_chunks_large_batches_and_handles_empty_records() -> None:
         assert server.conn.execute("SELECT COUNT(*) FROM earthquakes").fetchone()[0] == 0
         assert server.conn.execute("SELECT COUNT(*) FROM scrape_feeds").fetchone()[0] == 1
 
-        records = tuple(_make_record(f"eq-{i:03d}") for i in range(23))
+        records = tuple(
+            _make_record(
+                f"eq-{i:03d}",
+                time_ms=1700000000000 + i * 300_000,
+                latitude=37.25 + i * 0.5,
+            )
+            for i in range(23)
+        )
         store.save_result(_make_result(feed_id="all_week", earthquakes=records))
         assert server.conn.execute("SELECT COUNT(*) FROM earthquakes").fetchone()[0] == 23
         assert server.conn.execute("SELECT COUNT(*) FROM scrape_feeds").fetchone()[0] == 2
@@ -437,9 +460,164 @@ def test_turso_store_save_results_batches_multiple_sources() -> None:
         usgs_result = _make_result(feed_id="2.5_day", earthquakes=(_make_record("us1"),))
         phivolcs_result = _make_result(
             feed_id="phivolcs_latest",
-            earthquakes=(_make_record("phivolcs_1"),),
+            earthquakes=(
+                _make_record(
+                    "phivolcs_1",
+                    net="phivolcs",
+                    time_ms=1797584880000,
+                    latitude=13.97,
+                    longitude=120.14,
+                    updated_ms=None,
+                ),
+            ),
         )
         summaries = store.save_results((usgs_result, phivolcs_result))
         assert [s.feed_id for s in summaries] == ["2.5_day", "phivolcs_latest"]
         assert server.conn.execute("SELECT COUNT(*) FROM scrape_feeds").fetchone()[0] == 2
         assert server.conn.execute("SELECT COUNT(*) FROM earthquakes").fetchone()[0] == 2
+
+
+def test_turso_store_deduplicates_same_event_across_sources_in_one_batch() -> None:
+    with _LocalHranaServer() as server:
+        store = TursoStore(TursoConfig(url=server.url))
+
+        usgs_eq = _make_record(
+            "us6000ug9i",
+            magnitude=4.6,
+            place="2 km ESE of Tarragona, Philippines",
+            time_ms=1796646151600,
+            updated_ms=1796647000000,
+            latitude=7.0431,
+            longitude=126.4695,
+            depth_km=146.96,
+            net="us",
+        )
+        phivolcs_eq = _make_record(
+            "phivolcs_2026_1207_122228_B3F",
+            magnitude=4.5,
+            place="028 km S 69° E of Tarragona (Davao Oriental)",
+            time_ms=1796646120000,
+            updated_ms=None,
+            latitude=6.96,
+            longitude=126.69,
+            depth_km=142.0,
+            net="phivolcs",
+        )
+
+        summaries = store.save_results(
+            (
+                _make_result(feed_id="4.5_week", earthquakes=(usgs_eq,)),
+                _make_result(feed_id="phivolcs_latest", earthquakes=(phivolcs_eq,)),
+            )
+        )
+        assert [s.earthquakes_written for s in summaries] == [1, 0]
+
+        rows = server.conn.execute(
+            "SELECT id, net, ids, sources FROM earthquakes"
+        ).fetchall()
+        assert rows == [
+            (
+                "us6000ug9i",
+                "us",
+                ",us6000ug9i,phivolcs_2026_1207_122228_B3F,",
+                ",us,phivolcs,",
+            )
+        ]
+
+
+def test_turso_store_deduplicates_across_separate_runs_in_both_orders() -> None:
+    usgs_eq = _make_record(
+        "us6000ufx6",
+        magnitude=4.8,
+        place="237 km SSE of Sarangani, Philippines",
+        time_ms=1796475982298,
+        updated_ms=1796476500000,
+        latitude=3.4155,
+        longitude=126.2691,
+        depth_km=10.0,
+        net="us",
+    )
+    phivolcs_eq = _make_record(
+        "phivolcs_2026_1205_130628_B2",
+        magnitude=4.9,
+        place="247 km S 26° E of Balut Island",
+        time_ms=1796475960000,
+        updated_ms=None,
+        latitude=3.41,
+        longitude=126.41,
+        depth_km=53.0,
+        net="phivolcs",
+    )
+
+    # Order 1: PHIVOLCS saved first, USGS saved second -> PHIVOLCS row superseded by USGS.
+    with _LocalHranaServer() as server:
+        store = TursoStore(TursoConfig(url=server.url))
+        store.save_result(_make_result(feed_id="phivolcs_latest", earthquakes=(phivolcs_eq,)))
+        store.save_result(_make_result(feed_id="4.5_week", earthquakes=(usgs_eq,)))
+
+        rows = server.conn.execute("SELECT id, ids, sources FROM earthquakes").fetchall()
+        assert rows == [
+            (
+                "us6000ufx6",
+                ",us6000ufx6,phivolcs_2026_1205_130628_B2,",
+                ",us,phivolcs,",
+            )
+        ]
+
+        # Subsequent USGS-only scrape must preserve merged cross-source provenance.
+        store.save_result(_make_result(feed_id="4.5_week", earthquakes=(usgs_eq,)))
+        rows_after = server.conn.execute("SELECT id, ids, sources FROM earthquakes").fetchall()
+        assert rows_after == rows
+
+    # Order 2: USGS saved first, PHIVOLCS saved second -> USGS kept, provenance updated.
+    with _LocalHranaServer() as server:
+        store = TursoStore(TursoConfig(url=server.url))
+        store.save_result(_make_result(feed_id="4.5_week", earthquakes=(usgs_eq,)))
+        summary = store.save_result(
+            _make_result(feed_id="phivolcs_latest", earthquakes=(phivolcs_eq,))
+        )
+        assert summary.earthquakes_written == 0
+
+        rows = server.conn.execute("SELECT id, ids, sources FROM earthquakes").fetchall()
+        assert rows == [
+            (
+                "us6000ufx6",
+                ",us6000ufx6,phivolcs_2026_1205_130628_B2,",
+                ",us,phivolcs,",
+            )
+        ]
+
+
+def test_turso_store_replaces_superseded_phivolcs_bulletin_revision() -> None:
+    with _LocalHranaServer() as server:
+        store = TursoStore(TursoConfig(url=server.url))
+        b1 = _make_record(
+            "phivolcs_2026_1218_090829_B1",
+            magnitude=4.6,
+            time_ms=1797584880000,
+            updated_ms=None,
+            latitude=13.97,
+            longitude=120.14,
+            net="phivolcs",
+        )
+        b2f = _make_record(
+            "phivolcs_2026_1218_090829_B2F",
+            magnitude=4.8,
+            time_ms=1797584880000,
+            updated_ms=None,
+            latitude=13.98,
+            longitude=120.15,
+            net="phivolcs",
+        )
+
+        store.save_result(_make_result(feed_id="phivolcs_latest", earthquakes=(b1,)))
+        store.save_result(_make_result(feed_id="phivolcs_latest", earthquakes=(b2f,)))
+
+        rows = server.conn.execute("SELECT id, magnitude, ids FROM earthquakes").fetchall()
+        assert rows == [
+            (
+                "phivolcs_2026_1218_090829_B2F",
+                4.8,
+                ",phivolcs_2026_1218_090829_B2F,phivolcs_2026_1218_090829_B1,",
+            )
+        ]

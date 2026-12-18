@@ -4,6 +4,8 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from typing import Any
 
+from .dedup import deduplicate_earthquakes
+
 
 @dataclass(frozen=True, slots=True)
 class EarthquakeRecord:
@@ -126,13 +128,9 @@ class MultiScrapeResult:
 
     @property
     def earthquakes(self) -> tuple[EarthquakeRecord, ...]:
-        """Return all earthquake records across sources ordered newest-first."""
+        """Return deduplicated earthquake records across sources ordered newest-first."""
         combined = [eq for res in self.results for eq in res.earthquakes]
-        combined.sort(
-            key=lambda eq: eq.time_ms if eq.time_ms is not None else -1,
-            reverse=True,
-        )
-        return tuple(combined)
+        return deduplicate_earthquakes(combined)
 
     @property
     def dom_events(self) -> tuple[DomEventSummary, ...]:

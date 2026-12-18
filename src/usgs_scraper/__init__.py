@@ -1,4 +1,5 @@
 """USGS and PHIVOLCS earthquake scraper powered by oss-invisible/playwright."""
+from .dedup import deduplicate_earthquakes
 from .feeds import (
     DEFAULT_FEED_ID,
     DEFAULT_PHIVOLCS_FEED_ID,
@@ -61,6 +62,7 @@ __all__ = [
     "TursoStore",
     "UsgsEarthquakeScraper",
     "create_scraper",
+    "deduplicate_earthquakes",
     "default_feed_for_source",
     "normalize_source_id",
     "resolve_feed",

@@ -109,8 +109,10 @@ def test_scrape_multiple_sources_in_one_go_live() -> None:
     assert len(result.results) == 2
     assert result.results[0].source == "usgs"
     assert result.results[1].source == "phivolcs"
-    assert len(result.earthquakes) == (
-        len(result.results[0].earthquakes) + len(result.results[1].earthquakes)
+    usgs_count = len(result.results[0].earthquakes)
+    phivolcs_count = len(result.results[1].earthquakes)
+    assert max(usgs_count, phivolcs_count) <= len(result.earthquakes) <= (
+        usgs_count + phivolcs_count
     )
     nets = {eq.net for eq in result.earthquakes}
     assert "phivolcs" in nets
