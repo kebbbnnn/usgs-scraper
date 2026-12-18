@@ -1,17 +1,25 @@
-# USGS Earthquake Map Scraper
+# USGS & PHIVOLCS Earthquake Scraper
 
-Scraper for [`https://earthquake.usgs.gov/earthquakes/map/`](https://earthquake.usgs.gov/earthquakes/map/) built on [`oss-invisible/playwright`](https://github.com/oss-invisible/playwright) (`invisible-playwright`).
+Scraper for [`https://earthquake.usgs.gov/earthquakes/map/`](https://earthquake.usgs.gov/earthquakes/map/) and [`https://earthquake.phivolcs.dost.gov.ph/`](https://earthquake.phivolcs.dost.gov.ph/) built on [`oss-invisible/playwright`](https://github.com/oss-invisible/playwright) (`invisible-playwright`).
 
 ## How it works
 
+### USGS (`--source usgs`, default)
 The USGS Earthquake Map is an Angular single-page application backed by live GeoJSON feeds and a virtual-scrolled event list (`cdk-virtual-scroll-viewport`).
 
 `UsgsEarthquakeScraper`:
 1. Launches `invisible-playwright` (patched stealth Firefox with humanized pointer movement and deterministic session fingerprinting via `seed`).
 2. Intercepts the live `.geojson` network responses on `https://earthquake.usgs.gov/earthquakes/map/`.
-3. Optionally switches feeds directly through the **Settings** (`usgs-earthquakes-filter`) UI controls.
-4. Scrolls the Angular virtual-scroll list (`usgs-event-item`) to capture rendered DOM items, and clicks the top event to capture its `usgs-details-info-box` summary.
-5. Exports structured JSON or CSV.
+3. Scrolls the Angular virtual-scroll list (`usgs-event-item`) to capture rendered DOM items, and clicks the top event to capture its `usgs-details-info-box` summary.
+4. Exports structured JSON or CSV.
+
+### PHIVOLCS (`--source phivolcs`)
+The PHIVOLCS Latest Earthquake Information portal publishes current-month and monthly-archive HTML tables (`Date - Time (Philippine Time)`, coordinates, depth, magnitude, location) linked to individual earthquake information bulletins.
+
+`PhivolcsEarthquakeScraper`:
+1. Launches `invisible-playwright` to load `https://earthquake.phivolcs.dost.gov.ph/` (or a monthly archive page for `--feed YYYY-MM`).
+2. Parses the earthquake table, converts Philippine Time (`UTC+08:00`) timestamps to UTC, and normalizes events into the same `EarthquakeRecord` / `ScrapeResult` schema (`net="phivolcs"`, `id="phivolcs_<bulletin>"`).
+3. Optionally opens the top event's bulletin page to populate `selected_detail` (disable with `--no-detail`).
 
 ## Platform note (macOS vs Linux / Windows)
 
@@ -86,6 +94,8 @@ Or use the wrapper script:
 
 ```bash
 ./scripts/run-docker.sh --feed 4.5_week --format csv --output /app/output/quakes.csv
+./scripts/run-docker.sh --source phivolcs --seed 42 --output /app/output/phivolcs_earthquakes.json
+./scripts/run-docker.sh --source all --seed 42 --output /app/output/all_earthquakes.json
 ```
 
 ## Running natively (Linux x86_64 / Windows x86_64)
@@ -98,7 +108,11 @@ uv run usgs-scraper --feed 2.5_day --seed 42 --output output/earthquakes.json
 
 ## CLI options
 
-- `--feed`: `2.5_day` (default), `all_day`, `4.5_week`, `2.5_week`, `all_week`, `significant_month`, `4.5_month`, `2.5_month`, `all_month`
+- `--source`: `usgs` (default), `phivolcs`, `all`, comma-separated (`usgs,phivolcs`), or repeated (`--source usgs --source phivolcs`)
+- `--feed`:
+  - USGS: `2.5_day` (default), `all_day`, `4.5_week`, `2.5_week`, `all_week`, `significant_month`, `4.5_month`, `2.5_month`, `all_month`
+  - PHIVOLCS: `latest` (default) or `YYYY-MM` (2018-01 onward, e.g. `2026-11`)
+  - Multi-source: omit `--feed` to use each source's default, or pass `<source>:<feed>` pairs (e.g. `--feed usgs:4.5_week,phivolcs:2026-11`)
 - `--format`: `json` (default) or `csv`
 - `--output`: output file path (prints to stdout when omitted)
 - `--seed`: integer fingerprint seed for reproducible sessions

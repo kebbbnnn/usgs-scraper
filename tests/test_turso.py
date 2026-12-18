@@ -351,3 +351,95 @@ def test_turso_store_raises_turso_error_on_http_and_sql_failures() -> None:
         store = TursoStore(TursoConfig(url=server.url))
         with pytest.raises(TursoError, match="Turso SQL execution error"):
             store._execute_pipeline([("SELECT * FROM nonexistent_table", [])])
+
+
+def test_turso_store_persists_phivolcs_alongside_usgs() -> None:
+    with _LocalHranaServer() as server:
+        store = TursoStore(TursoConfig(url=server.url))
+        usgs_result = _make_result(feed_id="2.5_day", earthquakes=(_make_record("us1"),))
+        phivolcs_record = EarthquakeRecord(
+            id="phivolcs_2026_1218_090829_B1",
+            title="M 4.8 - Lubang",
+            place="Lubang (Occidental Mindoro)",
+            magnitude=4.8,
+            mag_type=None,
+            time_ms=1797584880000,
+            time_iso="2026-12-18T09:08:00+00:00",
+            updated_ms=None,
+            updated_iso=None,
+            longitude=120.14,
+            latitude=13.97,
+            depth_km=45.0,
+            url="https://earthquake.phivolcs.dost.gov.ph/2026_Earthquake_Information/December/2026_1218_090829_B1.html",
+            detail_url="https://earthquake.phivolcs.dost.gov.ph/2026_Earthquake_Information/December/2026_1218_090829_B1.html",
+            status=None,
+            tsunami=None,
+            significance=None,
+            felt=None,
+            cdi=None,
+            mmi=None,
+            alert=None,
+            net="phivolcs",
+            code="2026_1218_090829_B1",
+            ids=",phivolcs_2026_1218_090829_B1,",
+            sources=",phivolcs,",
+            types=",origin,bulletin,",
+            nst=None,
+            dmin=None,
+            rms=None,
+            gap=None,
+            event_type="earthquake",
+        )
+        phivolcs_result = ScrapeResult(
+            source="phivolcs",
+            source_url="https://earthquake.phivolcs.dost.gov.ph/",
+            scraped_at_iso="2026-12-18T09:20:00+00:00",
+            seed=42,
+            feed_id="phivolcs_latest",
+            feed_url="https://earthquake.phivolcs.dost.gov.ph/",
+            metadata=FeedMetadata(
+                title="PHIVOLCS Latest Earthquake Information",
+                url="https://earthquake.phivolcs.dost.gov.ph/",
+                api="phivolcs-html",
+                status=200,
+                count=1,
+                generated_ms=None,
+                generated_iso=None,
+                bbox=(120.14, 13.97, 45.0, 120.14, 13.97, 45.0),
+            ),
+            earthquakes=(phivolcs_record,),
+            dom_events=(),
+            selected_detail=None,
+        )
+
+        store.save_result(usgs_result)
+        store.save_result(phivolcs_result)
+
+        feeds = server.conn.execute(
+            "SELECT feed_id FROM scrape_feeds ORDER BY feed_id"
+        ).fetchall()
+        assert feeds == [("2.5_day",), ("phivolcs_latest",)]
+
+        nets = server.conn.execute(
+            "SELECT id, net, feed_id FROM earthquakes ORDER BY id"
+        ).fetchall()
+        assert nets == [
+            ("phivolcs_2026_1218_090829_B1", "phivolcs", "phivolcs_latest"),
+            ("us1", "us", "2.5_day"),
+        ]
+
+
+def test_turso_store_save_results_batches_multiple_sources() -> None:
+    with _LocalHranaServer() as server:
+        store = TursoStore(TursoConfig(url=server.url))
+        assert store.save_results(()) == ()
+
+        usgs_result = _make_result(feed_id="2.5_day", earthquakes=(_make_record("us1"),))
+        phivolcs_result = _make_result(
+            feed_id="phivolcs_latest",
+            earthquakes=(_make_record("phivolcs_1"),),
+        )
+        summaries = store.save_results((usgs_result, phivolcs_result))
+        assert [s.feed_id for s in summaries] == ["2.5_day", "phivolcs_latest"]
+        assert server.conn.execute("SELECT COUNT(*) FROM scrape_feeds").fetchone()[0] == 2
+        assert server.conn.execute("SELECT COUNT(*) FROM earthquakes").fetchone()[0] == 2

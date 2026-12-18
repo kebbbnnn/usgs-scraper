@@ -393,8 +393,32 @@ class TursoStore:
 
     def save_result(self, result: ScrapeResult) -> TursoSaveSummary:
         """Ensure schema and upsert feed metadata, earthquakes, and DOM events."""
+        return self.save_results([result])[0]
+
+    def save_results(self, results: Sequence[ScrapeResult]) -> tuple[TursoSaveSummary, ...]:
+        """Ensure schema and upsert multiple ScrapeResult payloads into Turso."""
+        if not results:
+            return ()
+
         self.ensure_schema()
 
+        statements: list[tuple[str, list[Any]]] = []
+        summaries: list[TursoSaveSummary] = []
+        for result in results:
+            res_statements, summary = self._build_result_statements(result)
+            statements.extend(res_statements)
+            summaries.append(summary)
+
+        for chunk in _chunked(statements, self._config.max_statements_per_request):
+            transactional_batch = [("BEGIN IMMEDIATE", []), *chunk, ("COMMIT", [])]
+            self._execute_pipeline(transactional_batch)
+
+        return tuple(summaries)
+
+    def _build_result_statements(
+        self,
+        result: ScrapeResult,
+    ) -> tuple[list[tuple[str, list[Any]]], TursoSaveSummary]:
         statements: list[tuple[str, list[Any]]] = []
         statements.extend(
             _build_upsert_statements(
@@ -442,15 +466,12 @@ class TursoStore:
             )
         )
 
-        for chunk in _chunked(statements, self._config.max_statements_per_request):
-            transactional_batch = [("BEGIN IMMEDIATE", []), *chunk, ("COMMIT", [])]
-            self._execute_pipeline(transactional_batch)
-
-        return TursoSaveSummary(
+        summary = TursoSaveSummary(
             feed_id=result.feed_id,
             earthquakes_written=len(earthquake_rows),
             dom_events_written=len(dom_rows),
         )
+        return statements, summary
 
     @contextmanager
     def _borrow_session(self) -> Iterator[requests.Session]:

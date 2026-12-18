@@ -1,11 +1,15 @@
 name: "USGS Earthquake Scraper"
-description: "Scrape live earthquake data from https://earthquake.usgs.gov/earthquakes/map/ using invisible-playwright."
+description: "Scrape live earthquake data from USGS or PHIVOLCS using invisible-playwright."
 
 inputs:
-  feed:
-    description: "USGS feed preset (2.5_day, all_day, 4.5_week, 2.5_week, all_week, significant_month, 4.5_month, 2.5_month, all_month)."
+  source:
+    description: "Earthquake data source(s): usgs, phivolcs, all, or comma-separated (e.g. usgs,phivolcs)."
     required: false
-    default: "2.5_day"
+    default: "usgs"
+  feed:
+    description: "Feed preset: USGS (2.5_day, ...), PHIVOLCS (latest, YYYY-MM), or <source>:<feed> pairs for multi-source runs."
+    required: false
+    default: ""
   format:
     description: "Output serialization format (json or csv)."
     required: false
@@ -102,6 +106,7 @@ runs:
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
+        INPUT_SOURCE: ${{ inputs.source }}
         INPUT_FEED: ${{ inputs.feed }}
         INPUT_FORMAT: ${{ inputs.format }}
         INPUT_OUTPUT: ${{ inputs.output }}
@@ -125,11 +130,13 @@ runs:
         [[ -n "${INPUT_TURSO_AUTH_TOKEN}" ]] && export TURSO_AUTH_TOKEN="${INPUT_TURSO_AUTH_TOKEN}"
 
         args=(
-          --feed "${INPUT_FEED}"
+          --source "${INPUT_SOURCE}"
           --format "${INPUT_FORMAT}"
           --locale "${INPUT_LOCALE}"
           --timeout-ms "${INPUT_TIMEOUT_MS}"
         )
+
+        [[ -n "${INPUT_FEED}" ]] && args+=(--feed "${INPUT_FEED}")
 
         [[ -n "${INPUT_OUTPUT}" ]] && args+=(--output "${INPUT_OUTPUT}")
         [[ -n "${INPUT_SEED}" ]] && args+=(--seed "${INPUT_SEED}")

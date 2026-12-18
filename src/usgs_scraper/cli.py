@@ -1,17 +1,62 @@
-"""Command-line interface for the USGS Earthquake Map scraper."""
+"""Command-line interface for the USGS and PHIVOLCS earthquake scraper."""
 from __future__ import annotations
 
 import argparse
 import os
 import sys
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 from urllib.parse import unquote, urlsplit
 
-from .feeds import DEFAULT_FEED_ID, FEED_PRESETS
+from .feeds import (
+    DEFAULT_FEED_ID,
+    DEFAULT_SOURCE_ID,
+    FEED_PRESETS,
+    SOURCE_ALL,
+    SOURCE_PHIVOLCS,
+    SUPPORTED_SOURCES,
+    resolve_feeds_for_sources,
+    resolve_sources,
+)
+from .models import MultiScrapeResult
 from .parser import serialize_csv, serialize_json
-from .scraper import ScrapeConfig, UsgsEarthquakeScraper
+from .scraper import (
+    MultiSourceScraper,
+    PhivolcsEarthquakeScraper,
+    ScrapeConfig,
+    UsgsEarthquakeScraper,
+)
 from .turso import TursoConfig, TursoStore
+
+
+class _AppendSourceAction(argparse.Action):
+    """Collect repeatable --source flags while keeping a clean string default."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        collected: list[str] = list(getattr(namespace, "_explicit_sources", []))
+        collected.append(str(values))
+        setattr(namespace, "_explicit_sources", collected)
+        setattr(namespace, self.dest, ",".join(collected))
+
+
+class _TrackExplicitFeedAction(argparse.Action):
+    """Store --feed while recording whether the user supplied it explicitly."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        setattr(namespace, self.dest, values)
+        setattr(namespace, "_feed_explicit", True)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -19,15 +64,30 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="usgs-scraper",
         description=(
-            "Scrape https://earthquake.usgs.gov/earthquakes/map/ using "
-            "oss-invisible/playwright."
+            "Scrape earthquake data from USGS "
+            "(https://earthquake.usgs.gov/earthquakes/map/) and/or PHIVOLCS "
+            "(https://earthquake.phivolcs.dost.gov.ph/) using oss-invisible/playwright."
+        ),
+    )
+    parser.add_argument(
+        "--source",
+        action=_AppendSourceAction,
+        default=DEFAULT_SOURCE_ID,
+        help=(
+            f"Earthquake data source(s) to scrape: {', '.join((*SUPPORTED_SOURCES, SOURCE_ALL))}, "
+            f"comma-separated, or repeatable --source (default: {DEFAULT_SOURCE_ID})."
         ),
     )
     parser.add_argument(
         "--feed",
+        action=_TrackExplicitFeedAction,
         default=DEFAULT_FEED_ID,
-        choices=list(FEED_PRESETS.keys()),
-        help=f"USGS feed preset to scrape (default: {DEFAULT_FEED_ID}).",
+        help=(
+            f"Feed preset to scrape. USGS presets: {', '.join(FEED_PRESETS)} "
+            f"(default: {DEFAULT_FEED_ID}). PHIVOLCS feeds: latest (default) or YYYY-MM "
+            "(e.g. 2026-11). For multiple sources, omit --feed or pass <source>:<feed> "
+            "pairs (e.g. usgs:4.5_week,phivolcs:latest)."
+        ),
     )
     parser.add_argument(
         "--format",
@@ -144,35 +204,64 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    raw_feed = str(args.feed) if getattr(args, "_feed_explicit", False) else None
     try:
+        sources = resolve_sources(args.source)
+        feed_map = resolve_feeds_for_sources(sources, raw_feed)
         turso_config = _resolve_turso_config(args.turso_url, args.turso_auth_token)
     except ValueError as exc:
         parser.error(str(exc))
 
-    config = ScrapeConfig(
-        feed_id=args.feed,
-        headless=not args.headed,
-        seed=args.seed,
-        proxy=_parse_proxy(args.proxy),
-        locale=args.locale,
-        timezone=args.timezone,
-        humanize=not args.no_humanize,
-        include_dom=not args.no_dom,
-        include_top_detail=not args.no_detail,
-        timeout_ms=args.timeout_ms,
-    )
+    proxy = _parse_proxy(args.proxy)
+    configs = [
+        ScrapeConfig(
+            source=source,
+            feed_id=feed_map[source],
+            headless=not args.headed,
+            seed=args.seed,
+            proxy=proxy,
+            locale=args.locale,
+            timezone=args.timezone,
+            humanize=not args.no_humanize,
+            include_dom=not args.no_dom,
+            include_top_detail=not args.no_detail,
+            timeout_ms=args.timeout_ms,
+        )
+        for source in sources
+    ]
 
-    scraper = UsgsEarthquakeScraper(config)
-    result = scraper.scrape()
+    if len(configs) == 1:
+        single_config = configs[0]
+        scraper_cls = (
+            PhivolcsEarthquakeScraper
+            if single_config.source == SOURCE_PHIVOLCS
+            else UsgsEarthquakeScraper
+        )
+        result = scraper_cls(single_config).scrape()
+    else:
+        result = MultiSourceScraper(configs).scrape()
 
     if turso_config is not None:
-        summary = TursoStore(turso_config).save_result(result)
-        print(
-            f"Saved {summary.earthquakes_written} earthquakes "
-            f"(DOM observed: {summary.dom_events_written}) to Turso "
-            f"(feed: {summary.feed_id})",
-            file=sys.stderr,
-        )
+        store = TursoStore(turso_config)
+        if isinstance(result, MultiScrapeResult):
+            summaries = store.save_results(result.results)
+            total_eq = sum(s.earthquakes_written for s in summaries)
+            total_dom = sum(s.dom_events_written for s in summaries)
+            feeds_label = ", ".join(s.feed_id for s in summaries)
+            print(
+                f"Saved {total_eq} earthquakes "
+                f"(DOM observed: {total_dom}) to Turso "
+                f"(feeds: {feeds_label})",
+                file=sys.stderr,
+            )
+        else:
+            summary = store.save_result(result)
+            print(
+                f"Saved {summary.earthquakes_written} earthquakes "
+                f"(DOM observed: {summary.dom_events_written}) to Turso "
+                f"(feed: {summary.feed_id})",
+                file=sys.stderr,
+            )
 
     rendered = (
         serialize_csv(result.earthquakes)

@@ -1,16 +1,58 @@
-"""USGS Earthquake Map scraper powered by oss-invisible/playwright."""
-from .feeds import DEFAULT_FEED_ID, FEED_PRESETS, FeedPreset, resolve_feed_preset
-from .models import DomEventSummary, EarthquakeRecord, FeedMetadata, ScrapeResult
-from .scraper import ScrapeConfig, UsgsEarthquakeScraper
+"""USGS and PHIVOLCS earthquake scraper powered by oss-invisible/playwright."""
+from .feeds import (
+    DEFAULT_FEED_ID,
+    DEFAULT_PHIVOLCS_FEED_ID,
+    DEFAULT_SOURCE_ID,
+    FEED_PRESETS,
+    PHIVOLCS_BASE_URL,
+    SOURCE_ALL,
+    SOURCE_PHIVOLCS,
+    SOURCE_USGS,
+    SUPPORTED_SOURCES,
+    FeedPreset,
+    PhivolcsFeed,
+    default_feed_for_source,
+    normalize_source_id,
+    resolve_feed,
+    resolve_feed_preset,
+    resolve_feeds_for_sources,
+    resolve_phivolcs_feed,
+    resolve_sources,
+)
+from .models import (
+    DomEventSummary,
+    EarthquakeRecord,
+    FeedMetadata,
+    MultiScrapeResult,
+    ScrapeResult,
+)
+from .scraper import (
+    MultiSourceScraper,
+    PhivolcsEarthquakeScraper,
+    ScrapeConfig,
+    UsgsEarthquakeScraper,
+    create_scraper,
+)
 from .turso import TursoConfig, TursoError, TursoSaveSummary, TursoStore
 
 __all__ = [
     "DEFAULT_FEED_ID",
+    "DEFAULT_PHIVOLCS_FEED_ID",
+    "DEFAULT_SOURCE_ID",
     "DomEventSummary",
     "EarthquakeRecord",
     "FEED_PRESETS",
     "FeedMetadata",
     "FeedPreset",
+    "MultiScrapeResult",
+    "MultiSourceScraper",
+    "PHIVOLCS_BASE_URL",
+    "PhivolcsEarthquakeScraper",
+    "PhivolcsFeed",
+    "SOURCE_ALL",
+    "SOURCE_PHIVOLCS",
+    "SOURCE_USGS",
+    "SUPPORTED_SOURCES",
     "ScrapeConfig",
     "ScrapeResult",
     "TursoConfig",
@@ -18,5 +60,12 @@ __all__ = [
     "TursoSaveSummary",
     "TursoStore",
     "UsgsEarthquakeScraper",
+    "create_scraper",
+    "default_feed_for_source",
+    "normalize_source_id",
+    "resolve_feed",
     "resolve_feed_preset",
+    "resolve_feeds_for_sources",
+    "resolve_phivolcs_feed",
+    "resolve_sources",
 ]

@@ -84,7 +84,7 @@ class DomEventSummary:
 
 @dataclass(frozen=True, slots=True)
 class ScrapeResult:
-    """Complete result returned by UsgsEarthquakeScraper."""
+    """Complete result returned by an earthquake scraper."""
 
     source_url: str
     scraped_at_iso: str
@@ -95,10 +95,12 @@ class ScrapeResult:
     earthquakes: tuple[EarthquakeRecord, ...]
     dom_events: tuple[DomEventSummary, ...]
     selected_detail: dict[str, Any] | None = None
+    source: str = "usgs"
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable dictionary representation."""
         return {
+            "source": self.source,
             "source_url": self.source_url,
             "scraped_at_iso": self.scraped_at_iso,
             "seed": self.seed,
@@ -110,4 +112,58 @@ class ScrapeResult:
             "earthquakes": [eq.to_dict() for eq in self.earthquakes],
             "dom_events": [item.to_dict() for item in self.dom_events],
             "selected_detail": self.selected_detail,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class MultiScrapeResult:
+    """Combined result returned when scraping multiple earthquake sources in one run."""
+
+    sources: tuple[str, ...]
+    scraped_at_iso: str
+    seed: int
+    results: tuple[ScrapeResult, ...]
+
+    @property
+    def earthquakes(self) -> tuple[EarthquakeRecord, ...]:
+        """Return all earthquake records across sources ordered newest-first."""
+        combined = [eq for res in self.results for eq in res.earthquakes]
+        combined.sort(
+            key=lambda eq: eq.time_ms if eq.time_ms is not None else -1,
+            reverse=True,
+        )
+        return tuple(combined)
+
+    @property
+    def dom_events(self) -> tuple[DomEventSummary, ...]:
+        """Return all DOM event summaries across sources."""
+        return tuple(item for res in self.results for item in res.dom_events)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable dictionary representation."""
+        earthquakes = self.earthquakes
+        dom_events = self.dom_events
+        return {
+            "source": ",".join(self.sources),
+            "sources": list(self.sources),
+            "scraped_at_iso": self.scraped_at_iso,
+            "seed": self.seed,
+            "count": len(earthquakes),
+            "dom_observed_count": len(dom_events),
+            "feeds": [
+                {
+                    "source": res.source,
+                    "source_url": res.source_url,
+                    "scraped_at_iso": res.scraped_at_iso,
+                    "feed_id": res.feed_id,
+                    "feed_url": res.feed_url,
+                    "count": len(res.earthquakes),
+                    "dom_observed_count": len(res.dom_events),
+                    "metadata": res.metadata.to_dict(),
+                    "selected_detail": res.selected_detail,
+                }
+                for res in self.results
+            ],
+            "earthquakes": [eq.to_dict() for eq in earthquakes],
+            "dom_events": [item.to_dict() for item in dom_events],
         }
