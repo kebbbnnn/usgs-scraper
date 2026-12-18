@@ -19,6 +19,8 @@ from .dedup import (
 from .models import DomEventSummary, EarthquakeRecord, ScrapeResult
 
 _SQLITE_SAFE_BIND_PARAMS = 900
+# SQLite parses chained `OR` clauses as a left-associative tree, and Turso/libSQL caps AST depth at 100.
+_SQLITE_SAFE_OR_CLAUSES = 40
 _DEFAULT_BATCH_SIZE = 25
 _DEFAULT_MAX_STATEMENTS_PER_REQUEST = 20
 _DEFAULT_TIMEOUT_S = 30.0
@@ -582,7 +584,10 @@ class TursoStore:
         select_queries: list[tuple[str, list[Any]]] = []
 
         windows = _build_time_windows(records, CROSS_SOURCE_TIME_WINDOW_MS)
-        max_windows_per_stmt = max(1, _SQLITE_SAFE_BIND_PARAMS // 2)
+        max_windows_per_stmt = min(
+            _SQLITE_SAFE_OR_CLAUSES,
+            max(1, _SQLITE_SAFE_BIND_PARAMS // 2),
+        )
         for window_chunk in _chunked(windows, max_windows_per_stmt):
             clauses = " OR ".join("(time_ms BETWEEN ? AND ?)" for _ in window_chunk)
             args = [bound for start, end in window_chunk for bound in (start, end)]

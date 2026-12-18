@@ -43,6 +43,7 @@ class _LocalHranaServer:
 
     def __init__(self, *, required_token: str | None = None, fail_status: int | None = None) -> None:
         self.conn = sqlite3.connect(":memory:", check_same_thread=False)
+        self.conn.setlimit(sqlite3.SQLITE_LIMIT_EXPR_DEPTH, 100)
         self.lock = threading.Lock()
         self.required_token = required_token
         self.fail_status = fail_status
@@ -621,3 +622,42 @@ def test_turso_store_replaces_superseded_phivolcs_bulletin_revision() -> None:
                 ",phivolcs_2026_1218_090829_B2F,phivolcs_2026_1218_090829_B1,",
             )
         ]
+
+
+def test_turso_store_handles_many_disjoint_time_windows_under_expr_depth_limit() -> None:
+    # Space records 2 hours apart (> 1h coalesce gap) to produce 250 distinct BETWEEN clauses.
+    records = tuple(
+        _make_record(
+            f"us-win-{i:03d}",
+            time_ms=1700000000000 + i * 7_200_000,
+            latitude=10.0 + (i % 40) * 0.5,
+            longitude=120.0 + (i // 40) * 0.5,
+            net="us",
+        )
+        for i in range(250)
+    )
+    with _LocalHranaServer() as server:
+        store = TursoStore(TursoConfig(url=server.url))
+        summary = store.save_result(_make_result(feed_id="all_month", earthquakes=records))
+        assert summary.earthquakes_written == 250
+        assert server.conn.execute("SELECT COUNT(*) FROM earthquakes").fetchone()[0] == 250
+
+        # Subsequent PHIVOLCS match inside the 200th window still reconciles cleanly.
+        target = records[200]
+        phivolcs_dup = _make_record(
+            "phivolcs_2023_1201_000000_B1",
+            time_ms=(target.time_ms or 0) + 15_000,
+            latitude=target.latitude or 0.0,
+            longitude=target.longitude or 0.0,
+            updated_ms=None,
+            net="phivolcs",
+        )
+        dup_summary = store.save_result(
+            _make_result(feed_id="phivolcs_latest", earthquakes=(phivolcs_dup,))
+        )
+        assert dup_summary.earthquakes_written == 0
+        merged_ids = server.conn.execute(
+            "SELECT ids FROM earthquakes WHERE id = ?",
+            (target.id,),
+        ).fetchone()[0]
+        assert merged_ids == f",{target.id},phivolcs_2023_1201_000000_B1,"
