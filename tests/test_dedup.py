@@ -5,6 +5,7 @@ from dataclasses import replace
 import math
 
 from usgs_scraper.dedup import (
+    VOLATILE_TELEMETRY_FIELDS,
     TaggedRecord,
     are_same_phivolcs_bulletin,
     cross_source_match_score,
@@ -320,3 +321,58 @@ def test_reconcile_with_existing_upserts_modified_record() -> None:
         existing=[existing],
     )
     assert [item.record.id for item in plan.records_to_upsert] == ["us-rev"]
+
+
+def test_reconcile_with_existing_ignores_reordered_csv_tokens() -> None:
+    existing = replace(
+        _eq("us1", ids=",us1,nc750,", sources=",us,nc,"),
+        types=",origin,phase-data,",
+    )
+    reordered = replace(
+        _eq("us1", ids=",nc750,us1,", sources=",nc,us,"),
+        types=",phase-data,origin,",
+    )
+
+    plan = reconcile_with_existing(
+        incoming=[TaggedRecord(record=reordered, owner_index=0)],
+        existing=[existing],
+    )
+    assert plan.records_to_upsert == ()
+    assert plan.existing_updates == ()
+
+
+def test_reconcile_with_existing_ignores_volatile_telemetry_fields_when_configured() -> None:
+    existing = _eq("us-vol", mag=4.1, updated_ms=100)
+    noisy = replace(
+        existing,
+        updated_ms=200,
+        updated_iso="2026-12-07T12:45:00+00:00",
+        significance=350,
+        felt=12,
+        cdi=3.4,
+        mmi=3.1,
+        nst=55,
+        dmin=0.9,
+        rms=0.6,
+        gap=48.0,
+    )
+
+    skipped = reconcile_with_existing(
+        incoming=[TaggedRecord(record=noisy, owner_index=0)],
+        existing=[existing],
+        ignore_fields=VOLATILE_TELEMETRY_FIELDS,
+    )
+    assert skipped.records_to_upsert == ()
+
+    default = reconcile_with_existing(
+        incoming=[TaggedRecord(record=noisy, owner_index=0)],
+        existing=[existing],
+    )
+    assert [item.record.id for item in default.records_to_upsert] == ["us-vol"]
+
+    core_changed = reconcile_with_existing(
+        incoming=[TaggedRecord(record=replace(noisy, magnitude=4.5), owner_index=0)],
+        existing=[existing],
+        ignore_fields=VOLATILE_TELEMETRY_FIELDS,
+    )
+    assert [item.record.id for item in core_changed.records_to_upsert] == ["us-vol"]

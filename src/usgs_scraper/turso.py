@@ -1,10 +1,12 @@
 """Turso (turso.tech / libSQL) HTTP pipeline persistence for USGS earthquake data."""
 from __future__ import annotations
 
+import hashlib
 import json
+import logging
 import math
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import Any, Iterator, Sequence
 from urllib.parse import urlsplit, urlunsplit
 
@@ -12,8 +14,10 @@ import requests
 
 from .dedup import (
     CROSS_SOURCE_TIME_WINDOW_MS,
+    VOLATILE_TELEMETRY_FIELDS,
     TaggedRecord,
     deduplicate_tagged_records,
+    parse_csv_tokens,
     reconcile_with_existing,
 )
 from .models import DomEventSummary, EarthquakeRecord, ScrapeResult
@@ -25,6 +29,9 @@ _DEFAULT_BATCH_SIZE = 25
 _DEFAULT_MAX_STATEMENTS_PER_REQUEST = 20
 _DEFAULT_TIMEOUT_S = 30.0
 _TIME_WINDOW_COALESCE_GAP_MS = 3_600_000
+_DOM_EVENT_KEY_COLUMNS = 3
+
+logger = logging.getLogger(__name__)
 
 _SCHEME_MAP: dict[str, str] = {
     "libsql": "https",
@@ -55,7 +62,8 @@ _SCHEMA_OBJECTS: tuple[tuple[str, str, str], ...] = (
             metadata_generated_ms INTEGER,
             metadata_generated_iso TEXT,
             metadata_bbox_json TEXT,
-            selected_detail_json TEXT
+            selected_detail_json TEXT,
+            content_hash TEXT
         )
         """.strip(),
     ),
@@ -111,11 +119,6 @@ _SCHEMA_OBJECTS: tuple[tuple[str, str, str], ...] = (
         "CREATE INDEX IF NOT EXISTS idx_earthquakes_magnitude ON earthquakes (magnitude DESC)",
     ),
     (
-        "index",
-        "idx_earthquakes_feed_id",
-        "CREATE INDEX IF NOT EXISTS idx_earthquakes_feed_id ON earthquakes (feed_id)",
-    ),
-    (
         "table",
         "dom_events",
         """
@@ -132,6 +135,9 @@ _SCHEMA_OBJECTS: tuple[tuple[str, str, str], ...] = (
         """.strip(),
     ),
 )
+
+_LEGACY_INDEXES_TO_DROP: tuple[str, ...] = ("idx_earthquakes_feed_id",)
+_CSV_TOKEN_FIELDS: frozenset[str] = frozenset({"ids", "sources", "types"})
 
 _FEED_COLUMNS: tuple[str, ...] = (
     "feed_id",
@@ -150,6 +156,7 @@ _FEED_COLUMNS: tuple[str, ...] = (
     "metadata_generated_iso",
     "metadata_bbox_json",
     "selected_detail_json",
+    "content_hash",
 )
 
 _EARTHQUAKE_COLUMNS: tuple[str, ...] = (
@@ -207,13 +214,31 @@ class TursoError(RuntimeError):
 
 @dataclass(frozen=True, slots=True)
 class TursoConfig:
-    """Connection and batching configuration for Turso HTTP persistence."""
+    """Connection, batching, and write-optimization config for Turso persistence."""
 
     url: str
     auth_token: str | None = None
     timeout_s: float = _DEFAULT_TIMEOUT_S
     batch_size: int = _DEFAULT_BATCH_SIZE
     max_statements_per_request: int = _DEFAULT_MAX_STATEMENTS_PER_REQUEST
+    persist_dom_events: bool = True
+    ignore_volatile_fields: bool = False
+    earthquakes_only: bool = False
+    min_magnitude: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class TursoUsageStats:
+    """Cumulative Hrana v2 row read/write counts returned by Turso."""
+
+    rows_read: int = 0
+    rows_written: int = 0
+
+    def __add__(self, other: TursoUsageStats) -> TursoUsageStats:
+        return TursoUsageStats(
+            rows_read=self.rows_read + other.rows_read,
+            rows_written=self.rows_written + other.rows_written,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -291,7 +316,112 @@ def _build_upsert_sql(
     )
 
 
-def _feed_row(result: ScrapeResult) -> tuple[Any, ...]:
+def _sanitize_json_value(value: Any) -> Any:
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {str(k): _sanitize_json_value(v) for k, v in sorted(value.items())}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json_value(v) for v in value]
+    return value
+
+
+def _filter_earthquakes_for_turso(
+    records: Sequence[EarthquakeRecord],
+    *,
+    earthquakes_only: bool,
+    min_magnitude: float | None,
+) -> tuple[EarthquakeRecord, ...]:
+    if not earthquakes_only and min_magnitude is None:
+        return tuple(records)
+    kept: list[EarthquakeRecord] = []
+    for rec in records:
+        if earthquakes_only and (rec.event_type or "").strip().lower() != "earthquake":
+            continue
+        if min_magnitude is not None:
+            if rec.magnitude is None or not math.isfinite(rec.magnitude) or rec.magnitude < min_magnitude:
+                continue
+        kept.append(rec)
+    return tuple(kept)
+
+
+def _canonical_record_payload(
+    record: EarthquakeRecord,
+    *,
+    ignore_fields: frozenset[str],
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {}
+    for field in fields(record):
+        if field.name in ignore_fields:
+            continue
+        value = getattr(record, field.name)
+        if field.name in _CSV_TOKEN_FIELDS:
+            payload[field.name] = sorted(parse_csv_tokens(value))
+        else:
+            payload[field.name] = _sanitize_json_value(value)
+    return payload
+
+
+def _compute_feed_content_hash(
+    result: ScrapeResult,
+    filtered_earthquakes: Sequence[EarthquakeRecord],
+    *,
+    persist_dom_events: bool,
+    ignore_fields: frozenset[str],
+) -> str:
+    """Compute a deterministic SHA-256 digest of a feed's persisted payload."""
+    dom_payload: list[tuple[str, str, str, str, int]] = []
+    if persist_dom_events:
+        deduped_dom: dict[tuple[str, str], DomEventSummary] = {}
+        for item in result.dom_events:
+            deduped_dom[(item.title, item.time_text)] = item
+        dom_payload = [
+            (title, time_text, item.callout, item.aside, 1 if item.is_significant else 0)
+            for (title, time_text), item in sorted(deduped_dom.items())
+        ]
+
+    meta = result.metadata
+    envelope = {
+        "feed_id": result.feed_id,
+        "source_url": result.source_url,
+        "feed_url": result.feed_url,
+        "metadata": _sanitize_json_value(
+            [
+                meta.title,
+                meta.url,
+                meta.api,
+                meta.status,
+                meta.count,
+                meta.generated_ms,
+                meta.generated_iso,
+                list(meta.bbox) if meta.bbox is not None else None,
+            ]
+        ),
+        "selected_detail": _sanitize_json_value(result.selected_detail),
+        "persist_dom_events": persist_dom_events,
+        "ignore_fields": sorted(ignore_fields),
+        "earthquakes": [
+            _canonical_record_payload(eq, ignore_fields=ignore_fields)
+            for eq in sorted(filtered_earthquakes, key=lambda rec: rec.id)
+        ],
+        "dom_events": dom_payload,
+    }
+    serialized = json.dumps(
+        envelope,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+def _feed_row(
+    result: ScrapeResult,
+    *,
+    content_hash: str,
+    filtered_count: int | None = None,
+) -> tuple[Any, ...]:
     meta = result.metadata
     bbox_json = json.dumps(list(meta.bbox)) if meta.bbox is not None else None
     detail_json = (
@@ -305,7 +435,7 @@ def _feed_row(result: ScrapeResult) -> tuple[Any, ...]:
         result.feed_url,
         result.scraped_at_iso,
         result.seed,
-        len(result.earthquakes),
+        len(result.earthquakes) if filtered_count is None else filtered_count,
         len(result.dom_events),
         meta.title,
         meta.url,
@@ -316,6 +446,7 @@ def _feed_row(result: ScrapeResult) -> tuple[Any, ...]:
         meta.generated_iso,
         bbox_json,
         detail_json,
+        content_hash,
     )
 
 
@@ -390,6 +521,34 @@ def _decode_hrana_cell(cell: dict[str, Any]) -> Any:
     if cell_type == "text":
         return str(cell["value"])
     return cell.get("value")
+
+
+def _as_non_negative_int(value: Any) -> int:
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return 0
+
+
+def _extract_hrana_usage(results: Sequence[dict[str, Any]]) -> TursoUsageStats:
+    rows_read = 0
+    rows_written = 0
+    for item in results:
+        response = item.get("response") or {}
+        result_obj = response.get("result") or {}
+        rows_read += _as_non_negative_int(result_obj.get("rows_read"))
+        rows_written += _as_non_negative_int(result_obj.get("rows_written"))
+    return TursoUsageStats(rows_read=rows_read, rows_written=rows_written)
+
+
+def _deduplicate_dom_events(
+    results: Sequence[ScrapeResult],
+) -> dict[tuple[str, str, str], tuple[int, DomEventSummary]]:
+    """Collapse incoming DOM events onto the dom_events primary key (last-wins)."""
+    deduped: dict[tuple[str, str, str], tuple[int, DomEventSummary]] = {}
+    for owner_idx, res in enumerate(results):
+        for item in res.dom_events:
+            deduped[(res.feed_id, item.title, item.time_text)] = (owner_idx, item)
+    return deduped
 
 
 def _extract_hrana_rows(result_item: dict[str, Any]) -> list[tuple[Any, ...]]:
@@ -488,28 +647,46 @@ class TursoStore:
             raise ValueError("TursoConfig.max_statements_per_request must be at least 1.")
         if config.timeout_s <= 0:
             raise ValueError("TursoConfig.timeout_s must be positive.")
+        if config.min_magnitude is not None and not math.isfinite(config.min_magnitude):
+            raise ValueError("TursoConfig.min_magnitude must be finite.")
 
         self._config = config
         self._pipeline_url = normalize_turso_pipeline_url(config.url)
         self._auth_token = (config.auth_token or "").strip() or None
         self._external_session = session
+        self._last_usage = TursoUsageStats()
 
     @property
     def pipeline_url(self) -> str:
         """Resolved Turso Hrana v2 HTTP pipeline endpoint URL."""
         return self._pipeline_url
 
+    @property
+    def last_usage(self) -> TursoUsageStats:
+        """Cumulative Hrana v2 rows_read/rows_written from the most recent save."""
+        return self._last_usage
+
+    def _active_schema_objects(self) -> tuple[tuple[str, str, str], ...]:
+        if self._config.persist_dom_events:
+            return _SCHEMA_OBJECTS
+        return tuple(obj for obj in _SCHEMA_OBJECTS if obj[1] != "dom_events")
+
     def ensure_schema(self) -> None:
-        """Create required tables and indexes if they do not already exist."""
-        placeholders = ", ".join("?" for _ in _SCHEMA_OBJECTS)
-        names = [name for _, name, _ in _SCHEMA_OBJECTS]
-        results = self._execute_pipeline(
+        """Create required tables/indexes, migrate content_hash, and drop legacy indexes."""
+        self._ensure_schema_with_usage()
+
+    def _ensure_schema_with_usage(self) -> TursoUsageStats:
+        schema_objects = self._active_schema_objects()
+        lookup_names = [name for _, name, _ in schema_objects] + list(_LEGACY_INDEXES_TO_DROP)
+        placeholders = ", ".join("?" for _ in lookup_names)
+        results, usage = self._execute_pipeline_with_usage(
             [
                 (
                     f"SELECT type, name FROM sqlite_master "
                     f"WHERE type IN ('table', 'index') AND name IN ({placeholders})",
-                    names,
-                )
+                    lookup_names,
+                ),
+                ("PRAGMA table_info(scrape_feeds)", []),
             ]
         )
         existing = {
@@ -517,13 +694,58 @@ class TursoStore:
             for row in _extract_hrana_rows(results[0])
             if len(row) == 2
         }
-        missing = [
+        scrape_feed_cols = {
+            str(row[1]) for row in _extract_hrana_rows(results[1]) if len(row) >= 2
+        }
+
+        migrations: list[tuple[str, list[Any]]] = [
             (sql, [])
-            for obj_type, name, sql in _SCHEMA_OBJECTS
+            for obj_type, name, sql in schema_objects
             if (obj_type, name) not in existing
         ]
-        if missing:
-            self._execute_pipeline(missing)
+        if ("table", "scrape_feeds") in existing and "content_hash" not in scrape_feed_cols:
+            migrations.append(("ALTER TABLE scrape_feeds ADD COLUMN content_hash TEXT", []))
+        for legacy_index in _LEGACY_INDEXES_TO_DROP:
+            if ("index", legacy_index) in existing:
+                migrations.append((f"DROP INDEX IF EXISTS {legacy_index}", []))
+
+        if migrations:
+            _, ddl_usage = self._execute_pipeline_with_usage(migrations)
+            usage += ddl_usage
+        return usage
+
+    def _fetch_existing_feed_hashes(
+        self,
+        feed_ids: Sequence[str],
+    ) -> tuple[dict[str, tuple[int | None, str | None]], TursoUsageStats]:
+        unique_ids = list(dict.fromkeys(feed_ids))
+        if not unique_ids:
+            return {}, TursoUsageStats()
+
+        queries: list[tuple[str, list[Any]]] = []
+        for id_chunk in _chunked(unique_ids, _SQLITE_SAFE_BIND_PARAMS):
+            placeholders = ", ".join("?" for _ in id_chunk)
+            queries.append(
+                (
+                    "SELECT feed_id, metadata_generated_ms, content_hash "
+                    f"FROM scrape_feeds WHERE feed_id IN ({placeholders})",
+                    list(id_chunk),
+                )
+            )
+
+        existing: dict[str, tuple[int | None, str | None]] = {}
+        usage = TursoUsageStats()
+        for query_chunk in _chunked(queries, self._config.max_statements_per_request):
+            results, chunk_usage = self._execute_pipeline_with_usage(query_chunk)
+            usage += chunk_usage
+            for item in results:
+                for row in _extract_hrana_rows(item):
+                    if len(row) != 3:
+                        continue
+                    gen_ms = int(row[1]) if isinstance(row[1], int) and not isinstance(row[1], bool) else None
+                    content_hash = str(row[2]) if row[2] is not None else None
+                    existing[str(row[0])] = (gen_ms, content_hash)
+        return existing, usage
 
     def save_result(self, result: ScrapeResult) -> TursoSaveSummary:
         """Ensure schema and upsert feed metadata, earthquakes, and DOM events."""
@@ -532,114 +754,246 @@ class TursoStore:
     def save_results(self, results: Sequence[ScrapeResult]) -> tuple[TursoSaveSummary, ...]:
         """Ensure schema and upsert deduplicated ScrapeResult payloads into Turso."""
         if not results:
+            self._last_usage = TursoUsageStats()
             return ()
 
-        self.ensure_schema()
-
-        tagged = [
-            TaggedRecord(record=eq, owner_index=idx)
-            for idx, res in enumerate(results)
-            for eq in res.earthquakes
-        ]
-        deduped_incoming = deduplicate_tagged_records(tagged)
-        existing_db = (
-            self._fetch_candidate_earthquakes([item.record for item in deduped_incoming])
-            if deduped_incoming
-            else ()
+        ignore_fields = (
+            VOLATILE_TELEMETRY_FIELDS if self._config.ignore_volatile_fields else frozenset()
         )
-        plan = reconcile_with_existing(deduped_incoming, existing_db)
-
-        eq_rows_by_owner: dict[int, list[tuple[Any, ...]]] = {}
-        eq_written_counts = [0] * len(results)
-        for item in plan.records_to_upsert:
-            res = results[item.owner_index]
-            eq_rows_by_owner.setdefault(item.owner_index, []).append(
-                _earthquake_row(
-                    item.record,
-                    feed_id=res.feed_id,
-                    scraped_at_iso=res.scraped_at_iso,
-                )
+        filtered_by_idx = [
+            _filter_earthquakes_for_turso(
+                res.earthquakes,
+                earthquakes_only=self._config.earthquakes_only,
+                min_magnitude=self._config.min_magnitude,
             )
-            eq_written_counts[item.owner_index] += 1
-
-        # Each entry is (sql, args, keep_with_next) so DELETEs stay atomic with upserts.
-        statements: list[tuple[str, list[Any], bool]] = []
-        for res in results:
-            for sql, args in _build_upsert_statements(
-                table="scrape_feeds",
-                columns=_FEED_COLUMNS,
-                conflict_columns=("feed_id",),
-                rows=[_feed_row(res)],
-                batch_size=1,
-            ):
-                statements.append((sql, args, False))
-
-        for id_chunk in _chunked(plan.superseded_ids, _SQLITE_SAFE_BIND_PARAMS):
-            placeholders = ", ".join("?" for _ in id_chunk)
-            statements.append(
-                (f"DELETE FROM earthquakes WHERE id IN ({placeholders})", list(id_chunk), True)
+            for res in results
+        ]
+        feed_hashes = [
+            _compute_feed_content_hash(
+                res,
+                filtered_by_idx[idx],
+                persist_dom_events=self._config.persist_dom_events,
+                ignore_fields=ignore_fields,
             )
+            for idx, res in enumerate(results)
+        ]
 
-        for owner_idx in sorted(eq_rows_by_owner):
-            for sql, args in _build_upsert_statements(
-                table="earthquakes",
-                columns=_EARTHQUAKE_COLUMNS,
-                conflict_columns=("id",),
-                rows=eq_rows_by_owner[owner_idx],
-                batch_size=self._config.batch_size,
-            ):
-                statements.append((sql, args, False))
+        usage = TursoUsageStats()
+        try:
+            usage += self._ensure_schema_with_usage()
 
-        for existing_id, new_ids, new_sources in plan.existing_updates:
-            statements.append(
-                (
-                    "UPDATE earthquakes SET ids = ?, sources = ? WHERE id = ?",
-                    [new_ids, new_sources, existing_id],
-                    False,
-                )
+            existing_feeds, feed_read_usage = self._fetch_existing_feed_hashes(
+                [res.feed_id for res in results]
             )
+            usage += feed_read_usage
 
-        for res in results:
-            dom_rows = [
-                _dom_event_row(
-                    item,
-                    feed_id=res.feed_id,
-                    scraped_at_iso=res.scraped_at_iso,
+            changed_indices: list[int] = []
+            for idx, res in enumerate(results):
+                stored = existing_feeds.get(res.feed_id)
+                if stored is not None and stored == (res.metadata.generated_ms, feed_hashes[idx]):
+                    continue
+                changed_indices.append(idx)
+
+            if not changed_indices:
+                logger.info(
+                    "Turso save skipped (feeds=%s unchanged, rows_read=%d, rows_written=%d)",
+                    ",".join(res.feed_id for res in results),
+                    usage.rows_read,
+                    usage.rows_written,
                 )
-                for item in res.dom_events
+                return tuple(
+                    TursoSaveSummary(
+                        feed_id=res.feed_id,
+                        earthquakes_written=0,
+                        dom_events_written=0,
+                    )
+                    for res in results
+                )
+
+            tagged = [
+                TaggedRecord(record=eq, owner_index=idx)
+                for idx in changed_indices
+                for eq in filtered_by_idx[idx]
             ]
-            for sql, args in _build_upsert_statements(
-                table="dom_events",
-                columns=_DOM_EVENT_COLUMNS,
-                conflict_columns=("feed_id", "title", "time_text"),
-                rows=dom_rows,
-                batch_size=self._config.batch_size,
-                where_changed_columns=("callout", "aside", "is_significant"),
-            ):
-                statements.append((sql, args, False))
+            deduped_incoming = deduplicate_tagged_records(tagged)
+            if deduped_incoming:
+                existing_db, eq_read_usage = self._fetch_candidate_earthquakes(
+                    [item.record for item in deduped_incoming]
+                )
+                usage += eq_read_usage
+            else:
+                existing_db = ()
+            plan = reconcile_with_existing(
+                deduped_incoming,
+                existing_db,
+                ignore_fields=ignore_fields,
+            )
 
-        for chunk in _chunk_transactional_statements(
-            statements, self._config.max_statements_per_request
-        ):
-            transactional_batch = [("BEGIN IMMEDIATE", []), *chunk, ("COMMIT", [])]
-            self._execute_pipeline(transactional_batch)
+            eq_rows_by_owner: dict[int, list[tuple[Any, ...]]] = {}
+            eq_written_counts = [0] * len(results)
+            for item in plan.records_to_upsert:
+                res = results[item.owner_index]
+                eq_rows_by_owner.setdefault(item.owner_index, []).append(
+                    _earthquake_row(
+                        item.record,
+                        feed_id=res.feed_id,
+                        scraped_at_iso=res.scraped_at_iso,
+                    )
+                )
+                eq_written_counts[item.owner_index] += 1
+
+            dom_rows_by_owner: dict[int, list[tuple[Any, ...]]] = {}
+            dom_written_counts = [0] * len(results)
+            if self._config.persist_dom_events:
+                changed_results = [results[idx] for idx in changed_indices]
+                local_deduped_dom = _deduplicate_dom_events(changed_results)
+                if local_deduped_dom:
+                    existing_dom, dom_read_usage = self._fetch_existing_dom_events(
+                        list(local_deduped_dom.keys())
+                    )
+                    usage += dom_read_usage
+                else:
+                    existing_dom = {}
+
+                for key, (local_owner_idx, item) in local_deduped_dom.items():
+                    owner_idx = changed_indices[local_owner_idx]
+                    normalized_sig = 1 if item.is_significant else 0
+                    if existing_dom.get(key) == (item.callout, item.aside, normalized_sig):
+                        continue
+                    res = results[owner_idx]
+                    dom_rows_by_owner.setdefault(owner_idx, []).append(
+                        _dom_event_row(
+                            item,
+                            feed_id=res.feed_id,
+                            scraped_at_iso=res.scraped_at_iso,
+                        )
+                    )
+                    dom_written_counts[owner_idx] += 1
+
+            # Each entry is (sql, args, keep_with_next) so DELETEs stay atomic with upserts.
+            statements: list[tuple[str, list[Any], bool]] = []
+            for idx in changed_indices:
+                res = results[idx]
+                for sql, args in _build_upsert_statements(
+                    table="scrape_feeds",
+                    columns=_FEED_COLUMNS,
+                    conflict_columns=("feed_id",),
+                    rows=[
+                        _feed_row(
+                            res,
+                            content_hash=feed_hashes[idx],
+                            filtered_count=len(filtered_by_idx[idx]),
+                        )
+                    ],
+                    batch_size=1,
+                ):
+                    statements.append((sql, args, False))
+
+            for id_chunk in _chunked(plan.superseded_ids, _SQLITE_SAFE_BIND_PARAMS):
+                placeholders = ", ".join("?" for _ in id_chunk)
+                statements.append(
+                    (f"DELETE FROM earthquakes WHERE id IN ({placeholders})", list(id_chunk), True)
+                )
+
+            for owner_idx in sorted(eq_rows_by_owner):
+                for sql, args in _build_upsert_statements(
+                    table="earthquakes",
+                    columns=_EARTHQUAKE_COLUMNS,
+                    conflict_columns=("id",),
+                    rows=eq_rows_by_owner[owner_idx],
+                    batch_size=self._config.batch_size,
+                ):
+                    statements.append((sql, args, False))
+
+            for existing_id, new_ids, new_sources in plan.existing_updates:
+                statements.append(
+                    (
+                        "UPDATE earthquakes SET ids = ?, sources = ? WHERE id = ?",
+                        [new_ids, new_sources, existing_id],
+                        False,
+                    )
+                )
+
+            for owner_idx in sorted(dom_rows_by_owner):
+                for sql, args in _build_upsert_statements(
+                    table="dom_events",
+                    columns=_DOM_EVENT_COLUMNS,
+                    conflict_columns=("feed_id", "title", "time_text"),
+                    rows=dom_rows_by_owner[owner_idx],
+                    batch_size=self._config.batch_size,
+                    where_changed_columns=("callout", "aside", "is_significant"),
+                ):
+                    statements.append((sql, args, False))
+
+            for chunk in _chunk_transactional_statements(
+                statements, self._config.max_statements_per_request
+            ):
+                transactional_batch = [("BEGIN IMMEDIATE", []), *chunk, ("COMMIT", [])]
+                _, write_usage = self._execute_pipeline_with_usage(transactional_batch)
+                usage += write_usage
+        finally:
+            self._last_usage = usage
+
+        logger.info(
+            "Turso save complete (feeds=%s, earthquakes_written=%d, "
+            "dom_events_written=%d, rows_read=%d, rows_written=%d)",
+            ",".join(res.feed_id for res in results),
+            sum(eq_written_counts),
+            sum(dom_written_counts),
+            usage.rows_read,
+            usage.rows_written,
+        )
 
         return tuple(
             TursoSaveSummary(
                 feed_id=res.feed_id,
                 earthquakes_written=eq_written_counts[idx],
-                dom_events_written=len(res.dom_events),
+                dom_events_written=dom_written_counts[idx],
             )
             for idx, res in enumerate(results)
         )
 
+    def _fetch_existing_dom_events(
+        self,
+        keys: Sequence[tuple[str, str, str]],
+    ) -> tuple[dict[tuple[str, str, str], tuple[str, str, int]], TursoUsageStats]:
+        """Query existing DOM event mutable fields matching the incoming primary keys."""
+        if not keys:
+            return {}, TursoUsageStats()
+
+        max_keys_per_stmt = max(1, _SQLITE_SAFE_BIND_PARAMS // _DOM_EVENT_KEY_COLUMNS)
+        select_queries: list[tuple[str, list[Any]]] = []
+        for key_chunk in _chunked(keys, max_keys_per_stmt):
+            values_clause = ", ".join("(?, ?, ?)" for _ in key_chunk)
+            args = [value for key in key_chunk for value in key]
+            select_queries.append(
+                (
+                    "SELECT feed_id, title, time_text, callout, aside, is_significant "
+                    f"FROM dom_events WHERE (feed_id, title, time_text) IN (VALUES {values_clause})",
+                    args,
+                )
+            )
+
+        existing: dict[tuple[str, str, str], tuple[str, str, int]] = {}
+        usage = TursoUsageStats()
+        for query_chunk in _chunked(select_queries, self._config.max_statements_per_request):
+            results, chunk_usage = self._execute_pipeline_with_usage(query_chunk)
+            usage += chunk_usage
+            for item in results:
+                for row in _extract_hrana_rows(item):
+                    if len(row) != 6:
+                        continue
+                    key = (str(row[0]), str(row[1]), str(row[2]))
+                    existing[key] = (str(row[3]), str(row[4]), 1 if row[5] else 0)
+        return existing, usage
+
     def _fetch_candidate_earthquakes(
         self,
         records: Sequence[EarthquakeRecord],
-    ) -> tuple[EarthquakeRecord, ...]:
+    ) -> tuple[tuple[EarthquakeRecord, ...], TursoUsageStats]:
         """Query existing earthquakes overlapping incoming IDs or time windows."""
         if not records:
-            return ()
+            return (), TursoUsageStats()
 
         col_list = ", ".join(_EARTHQUAKE_RECORD_COLUMNS)
         select_queries: list[tuple[str, list[Any]]] = []
@@ -662,12 +1016,14 @@ class TursoStore:
             )
 
         if not select_queries:
-            return ()
+            return (), TursoUsageStats()
 
         seen_ids: set[str] = set()
         candidates: list[EarthquakeRecord] = []
+        usage = TursoUsageStats()
         for query_chunk in _chunked(select_queries, self._config.max_statements_per_request):
-            results = self._execute_pipeline(query_chunk)
+            results, chunk_usage = self._execute_pipeline_with_usage(query_chunk)
+            usage += chunk_usage
             for item in results:
                 for row in _extract_hrana_rows(item):
                     if len(row) != len(_EARTHQUAKE_RECORD_COLUMNS):
@@ -676,7 +1032,7 @@ class TursoStore:
                     if record.id not in seen_ids:
                         seen_ids.add(record.id)
                         candidates.append(record)
-        return tuple(candidates)
+        return tuple(candidates), usage
 
     @contextmanager
     def _borrow_session(self) -> Iterator[requests.Session]:
@@ -690,8 +1046,15 @@ class TursoStore:
         self,
         statements: Sequence[tuple[str, Sequence[Any]]],
     ) -> list[dict[str, Any]]:
+        results, _ = self._execute_pipeline_with_usage(statements)
+        return results
+
+    def _execute_pipeline_with_usage(
+        self,
+        statements: Sequence[tuple[str, Sequence[Any]]],
+    ) -> tuple[list[dict[str, Any]], TursoUsageStats]:
         if not statements:
-            return []
+            return [], TursoUsageStats()
 
         requests_payload: list[dict[str, Any]] = [
             {
@@ -748,4 +1111,12 @@ class TursoStore:
                 detail = f"[{code}] {message}" if code else message
                 raise TursoError(f"Turso SQL execution error at step {idx}: {detail}")
 
-        return results[: len(statements)]
+        stmt_results = results[: len(statements)]
+        usage = _extract_hrana_usage(stmt_results)
+        logger.debug(
+            "Turso pipeline executed (statements=%d, rows_read=%d, rows_written=%d)",
+            len(stmt_results),
+            usage.rows_read,
+            usage.rows_written,
+        )
+        return stmt_results, usage

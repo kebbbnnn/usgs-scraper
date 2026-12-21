@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import sqlite3
 import threading
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -20,6 +22,7 @@ from usgs_scraper.turso import (
     TursoConfig,
     TursoError,
     TursoStore,
+    TursoUsageStats,
     encode_hrana_arg,
     normalize_turso_pipeline_url,
 )
@@ -41,12 +44,21 @@ def _decode_hrana_arg(arg: dict[str, Any]) -> Any:
 class _LocalHranaServer:
     """Minimal local /v2/pipeline HTTP server backed by an in-memory SQLite DB."""
 
-    def __init__(self, *, required_token: str | None = None, fail_status: int | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        required_token: str | None = None,
+        fail_status: int | None = None,
+        include_usage: bool = True,
+        fail_on_sql_substring: str | None = None,
+    ) -> None:
         self.conn = sqlite3.connect(":memory:", check_same_thread=False)
         self.conn.setlimit(sqlite3.SQLITE_LIMIT_EXPR_DEPTH, 100)
         self.lock = threading.Lock()
         self.required_token = required_token
         self.fail_status = fail_status
+        self.include_usage = include_usage
+        self.fail_on_sql_substring = fail_on_sql_substring
         self.requests_seen: list[dict[str, Any]] = []
         self.auth_headers: list[str | None] = []
 
@@ -96,22 +108,36 @@ class _LocalHranaServer:
                             sql = stmt["sql"]
                             args = [_decode_hrana_arg(a) for a in stmt.get("args", [])]
                             try:
+                                if (
+                                    parent.fail_on_sql_substring
+                                    and parent.fail_on_sql_substring in sql
+                                ):
+                                    raise sqlite3.OperationalError("simulated failure")
+                                changes_before = parent.conn.total_changes
                                 cursor = parent.conn.execute(sql, args)
                                 if cursor.description:
                                     cols = [{"name": col[0]} for col in cursor.description]
+                                    fetched_rows = cursor.fetchall()
                                     rows = [
                                         [encode_hrana_arg(cell) for cell in row]
-                                        for row in cursor.fetchall()
+                                        for row in fetched_rows
                                     ]
+                                    rows_read = len(fetched_rows)
                                 else:
                                     cols = []
                                     rows = []
+                                    rows_read = 0
+                                rows_written = parent.conn.total_changes - changes_before
+                                result_payload: dict[str, Any] = {"cols": cols, "rows": rows}
+                                if parent.include_usage:
+                                    result_payload["rows_read"] = rows_read
+                                    result_payload["rows_written"] = rows_written
                                 results.append(
                                     {
                                         "type": "ok",
                                         "response": {
                                             "type": "execute",
-                                            "result": {"cols": cols, "rows": rows},
+                                            "result": result_payload,
                                         },
                                     }
                                 )
@@ -311,6 +337,7 @@ def test_turso_store_inserts_and_overwrites_duplicates() -> None:
         )
         summary2 = store.save_result(second_run)
         assert summary2.earthquakes_written == 2
+        assert summary2.dom_events_written == 1
 
         rows = server.conn.execute(
             "SELECT id, magnitude, status, updated_ms, scraped_at_iso FROM earthquakes ORDER BY id"
@@ -700,6 +727,7 @@ def test_turso_store_skips_ddl_and_unchanged_writes_on_repeat_run() -> None:
         )
         summary1 = store.save_result(first)
         assert summary1.earthquakes_written == 2
+        assert summary1.dom_events_written == 2
 
         req_cursor = len(server.requests_seen)
         second = _make_result(
@@ -718,10 +746,14 @@ def test_turso_store_skips_ddl_and_unchanged_writes_on_repeat_run() -> None:
         )
         summary2 = store.save_result(second)
         assert summary2.earthquakes_written == 0
+        assert summary2.dom_events_written == 1
 
         sqls = _executed_sqls(server, req_cursor)
         assert not any(sql.startswith("CREATE ") for sql in sqls)
         assert not any("INSERT INTO earthquakes" in sql for sql in sqls)
+        dom_insert_sqls = [sql for sql in sqls if "INSERT INTO dom_events" in sql]
+        assert len(dom_insert_sqls) == 1
+        assert dom_insert_sqls[0].count("VALUES (") == 1
 
         eq_timestamps = server.conn.execute(
             "SELECT id, scraped_at_iso FROM earthquakes ORDER BY id"
@@ -739,18 +771,344 @@ def test_turso_store_skips_ddl_and_unchanged_writes_on_repeat_run() -> None:
             ("Unchanged Event", "4.2", 0, "2026-12-11T10:00:00+00:00"),
         ]
 
+        req_cursor = len(server.requests_seen)
+        summary3 = store.save_result(
+            _make_result(
+                scraped_at_iso="2026-12-11T10:10:00+00:00",
+                earthquakes=(unchanged_eq, nan_eq),
+                dom_events=(
+                    dom_same,
+                    DomEventSummary(
+                        callout="3.5",
+                        title="Changed Event",
+                        time_text="2026-12-11 09:55:00 (UTC)",
+                        aside="8.0 km",
+                        is_significant=True,
+                    ),
+                ),
+            )
+        )
+        assert summary3.earthquakes_written == 0
+        assert summary3.dom_events_written == 0
+        sqls3 = _executed_sqls(server, req_cursor)
+        assert not any("INSERT INTO earthquakes" in sql for sql in sqls3)
+        assert not any("INSERT INTO dom_events" in sql for sql in sqls3)
+        assert not any("FROM earthquakes" in sql for sql in sqls3)
+        assert not any("FROM dom_events" in sql for sql in sqls3)
+        assert store.last_usage.rows_written == 0
+
+
+def test_turso_store_deduplicates_dom_event_pk_collisions_without_ping_pong() -> None:
+    dom_v1 = DomEventSummary(
+        callout="2.1",
+        title="Manila",
+        time_text="18 December 2026 - 05:08 PM",
+        aside="10 km",
+        is_significant=False,
+    )
+    dom_v2 = DomEventSummary(
+        callout="2.4",
+        title="Manila",
+        time_text="18 December 2026 - 05:08 PM",
+        aside="12 km",
+        is_significant=False,
+    )
+    with _LocalHranaServer() as server:
+        store = TursoStore(TursoConfig(url=server.url))
+        summary1 = store.save_result(
+            _make_result(
+                feed_id="phivolcs_latest",
+                scraped_at_iso="2026-12-18T10:00:00+00:00",
+                dom_events=(dom_v1, dom_v2),
+            )
+        )
+        assert summary1.dom_events_written == 1
+        assert store.last_usage.rows_written == 2
+        assert server.conn.execute("SELECT callout, aside FROM dom_events").fetchall() == [
+            ("2.4", "12 km")
+        ]
+
+        req_cursor = len(server.requests_seen)
+        summary2 = store.save_result(
+            _make_result(
+                feed_id="phivolcs_latest",
+                scraped_at_iso="2026-12-18T10:05:00+00:00",
+                dom_events=(dom_v1, dom_v2),
+            )
+        )
+        assert summary2.dom_events_written == 0
+        assert store.last_usage.rows_written == 0
+        assert not any("INSERT INTO dom_events" in sql for sql in _executed_sqls(server, req_cursor))
+
+
+def test_turso_store_reports_hrana_usage_and_logs_summary(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger="usgs_scraper.turso")
+    dom_item = DomEventSummary(
+        callout="4.1",
+        title="Sample DOM",
+        time_text="2026-12-11 09:50:00 (UTC)",
+        aside="9 km",
+        is_significant=False,
+    )
+    with _LocalHranaServer() as server:
+        store = TursoStore(TursoConfig(url=server.url))
+        store.save_result(
+            _make_result(earthquakes=(_make_record("eq1"),), dom_events=(dom_item,))
+        )
+        assert store.last_usage == TursoUsageStats(rows_read=0, rows_written=3)
+        assert "rows_read=0, rows_written=3" in caplog.text
+
+        caplog.clear()
+        store.save_result(
+            _make_result(
+                scraped_at_iso="2026-12-11T10:05:00+00:00",
+                earthquakes=(_make_record("eq1"),),
+                dom_events=(dom_item,),
+            )
+        )
+        # 5 sqlite_master rows + 17 scrape_feeds PRAGMA columns + 1 scrape_feeds lookup hit.
+        assert store.last_usage == TursoUsageStats(rows_read=23, rows_written=0)
+        assert "Turso save skipped" in caplog.text
+        assert "rows_read=23, rows_written=0" in caplog.text
+
+    with _LocalHranaServer(include_usage=False) as server:
+        store = TursoStore(TursoConfig(url=server.url))
+        store.save_result(_make_result(earthquakes=(_make_record("eq1"),)))
+        assert store.last_usage == TursoUsageStats(rows_read=0, rows_written=0)
+
+
+def test_turso_store_tracks_partial_usage_when_later_batch_fails() -> None:
+    dom_item = DomEventSummary(
+        callout="3.8",
+        title="Existing DOM",
+        time_text="2026-12-11 09:50:00 (UTC)",
+        aside="7 km",
+        is_significant=False,
+    )
+    with _LocalHranaServer() as server:
+        store = TursoStore(TursoConfig(url=server.url))
+        store.save_result(_make_result(dom_events=(dom_item,)))
+
+        server.fail_on_sql_substring = "INSERT INTO scrape_feeds"
+        with pytest.raises(TursoError, match="simulated failure"):
+            store.save_result(
+                _make_result(
+                    scraped_at_iso="2026-12-11T10:05:00+00:00",
+                    dom_events=(replace(dom_item, callout="4.0"),),
+                )
+            )
+        # 5 sqlite_master + 17 PRAGMA + 1 scrape_feeds + 1 dom_event row before failure.
+        assert store.last_usage == TursoUsageStats(rows_read=24, rows_written=0)
+
 
 def test_turso_store_creates_only_missing_schema_objects() -> None:
     with _LocalHranaServer() as server:
         store = TursoStore(TursoConfig(url=server.url))
         store.ensure_schema()
 
-        server.conn.execute("DROP INDEX idx_earthquakes_feed_id")
+        server.conn.execute("DROP INDEX idx_earthquakes_magnitude")
         req_cursor = len(server.requests_seen)
 
         store.ensure_schema()
         sqls = _executed_sqls(server, req_cursor)
         create_sqls = [sql for sql in sqls if sql.startswith("CREATE ")]
         assert create_sqls == [
-            "CREATE INDEX IF NOT EXISTS idx_earthquakes_feed_id ON earthquakes (feed_id)"
+            "CREATE INDEX IF NOT EXISTS idx_earthquakes_magnitude ON earthquakes (magnitude DESC)"
         ]
+
+
+def test_turso_store_migrates_legacy_schema_and_drops_feed_id_index() -> None:
+    with _LocalHranaServer() as server:
+        server.conn.execute(
+            """
+            CREATE TABLE scrape_feeds (
+                feed_id TEXT PRIMARY KEY,
+                source_url TEXT NOT NULL,
+                feed_url TEXT NOT NULL,
+                scraped_at_iso TEXT NOT NULL,
+                seed INTEGER NOT NULL,
+                count INTEGER NOT NULL,
+                dom_observed_count INTEGER NOT NULL,
+                metadata_title TEXT,
+                metadata_url TEXT,
+                metadata_api TEXT,
+                metadata_status INTEGER,
+                metadata_count INTEGER,
+                metadata_generated_ms INTEGER,
+                metadata_generated_iso TEXT,
+                metadata_bbox_json TEXT,
+                selected_detail_json TEXT
+            )
+            """
+        )
+        server.conn.execute(
+            "CREATE TABLE earthquakes (id TEXT PRIMARY KEY, time_ms INTEGER, magnitude REAL, feed_id TEXT)"
+        )
+        server.conn.execute(
+            "CREATE INDEX idx_earthquakes_time_ms ON earthquakes (time_ms DESC)"
+        )
+        server.conn.execute(
+            "CREATE INDEX idx_earthquakes_magnitude ON earthquakes (magnitude DESC)"
+        )
+        server.conn.execute(
+            "CREATE INDEX idx_earthquakes_feed_id ON earthquakes (feed_id)"
+        )
+
+        store = TursoStore(TursoConfig(url=server.url))
+        store.ensure_schema()
+
+        feed_cols = [
+            row[1] for row in server.conn.execute("PRAGMA table_info(scrape_feeds)").fetchall()
+        ]
+        assert "content_hash" in feed_cols
+        indexes = [
+            row[0]
+            for row in server.conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index'"
+            ).fetchall()
+        ]
+        assert "idx_earthquakes_feed_id" not in indexes
+
+        req_cursor = len(server.requests_seen)
+        store.ensure_schema()
+        sqls = _executed_sqls(server, req_cursor)
+        assert not any(
+            sql.startswith(("CREATE ", "ALTER ", "DROP ")) for sql in sqls
+        )
+
+
+def test_turso_store_persist_dom_events_false_skips_dom_table_and_queries() -> None:
+    dom_v1 = DomEventSummary(
+        callout="3.5",
+        title="Sample",
+        time_text="2026-12-11 09:50:00 (UTC+08:00)",
+        aside="10 km",
+        is_significant=False,
+    )
+    dom_v2 = replace(dom_v1, time_text="2026-12-11 01:50:00 (UTC)")
+    with _LocalHranaServer() as server:
+        store = TursoStore(TursoConfig(url=server.url, persist_dom_events=False))
+        summary1 = store.save_result(
+            _make_result(earthquakes=(_make_record("eq1"),), dom_events=(dom_v1,))
+        )
+        assert summary1.earthquakes_written == 1
+        assert summary1.dom_events_written == 0
+        tables = [
+            row[0]
+            for row in server.conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        ]
+        assert "dom_events" not in tables
+
+        req_cursor = len(server.requests_seen)
+        summary2 = store.save_result(
+            _make_result(
+                scraped_at_iso="2026-12-11T10:05:00+00:00",
+                earthquakes=(_make_record("eq1"),),
+                dom_events=(dom_v2,),
+            )
+        )
+        assert summary2.earthquakes_written == 0
+        assert summary2.dom_events_written == 0
+        assert store.last_usage.rows_written == 0
+        assert not any("dom_events" in sql for sql in _executed_sqls(server, req_cursor))
+
+
+def test_turso_store_filters_records_and_ignores_volatile_fields() -> None:
+    quarry = replace(_make_record("q1", magnitude=3.8), event_type="quarry blast")
+    micro = _make_record("eq-micro", magnitude=1.8, updated_ms=100)
+    kept = _make_record("eq-main", magnitude=3.8, updated_ms=100)
+    kept_volatile_update = replace(kept, updated_ms=200, felt=15, rms=0.45, nst=44)
+    kept_mag_update = replace(kept_volatile_update, magnitude=4.2)
+
+    with _LocalHranaServer() as server:
+        store = TursoStore(
+            TursoConfig(
+                url=server.url,
+                persist_dom_events=False,
+                ignore_volatile_fields=True,
+                earthquakes_only=True,
+                min_magnitude=3.0,
+            )
+        )
+        summary1 = store.save_result(
+            _make_result(earthquakes=(quarry, micro, kept))
+        )
+        assert summary1.earthquakes_written == 1
+        assert server.conn.execute("SELECT id FROM earthquakes").fetchall() == [("eq-main",)]
+
+        summary2 = store.save_result(
+            _make_result(
+                scraped_at_iso="2026-12-11T10:05:00+00:00",
+                earthquakes=(quarry, micro, kept_volatile_update),
+            )
+        )
+        assert summary2.earthquakes_written == 0
+        assert store.last_usage.rows_written == 0
+
+        summary3 = store.save_result(
+            _make_result(
+                scraped_at_iso="2026-12-11T10:10:00+00:00",
+                earthquakes=(quarry, micro, kept_mag_update),
+            )
+        )
+        assert summary3.earthquakes_written == 1
+        assert server.conn.execute(
+            "SELECT magnitude FROM earthquakes WHERE id = 'eq-main'"
+        ).fetchone() == (4.2,)
+
+
+def test_turso_store_short_circuits_per_feed_in_multi_source_batch() -> None:
+    usgs = _make_record("us1", net="us", time_ms=1797584880000, latitude=10.0, longitude=120.0)
+    ph1 = _make_record(
+        "phivolcs_1",
+        net="phivolcs",
+        time_ms=1797589880000,
+        latitude=14.0,
+        longitude=121.0,
+        updated_ms=None,
+    )
+    ph2 = _make_record(
+        "phivolcs_2",
+        net="phivolcs",
+        time_ms=1797594880000,
+        latitude=15.0,
+        longitude=122.0,
+        updated_ms=None,
+    )
+
+    with _LocalHranaServer() as server:
+        store = TursoStore(TursoConfig(url=server.url, persist_dom_events=False))
+        store.save_results(
+            (
+                _make_result(feed_id="2.5_day", earthquakes=(usgs,)),
+                _make_result(feed_id="phivolcs_latest", earthquakes=(ph1,)),
+            )
+        )
+
+        req_cursor = len(server.requests_seen)
+        summaries = store.save_results(
+            (
+                _make_result(
+                    feed_id="2.5_day",
+                    scraped_at_iso="2026-12-11T10:05:00+00:00",
+                    earthquakes=(usgs,),
+                ),
+                _make_result(
+                    feed_id="phivolcs_latest",
+                    scraped_at_iso="2026-12-11T10:05:00+00:00",
+                    earthquakes=(ph1, ph2),
+                ),
+            )
+        )
+        assert [s.earthquakes_written for s in summaries] == [0, 1]
+        insert_sqls = [
+            sql
+            for sql in _executed_sqls(server, req_cursor)
+            if "INSERT INTO earthquakes" in sql
+        ]
+        assert len(insert_sqls) == 1
+        assert insert_sqls[0].count("VALUES (") == 1

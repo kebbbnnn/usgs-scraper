@@ -27,9 +27,9 @@ inputs:
     required: false
     default: ""
   timezone:
-    description: "Optional IANA timezone override (default: auto-derived from egress IP)."
+    description: "Optional IANA timezone override (default: UTC for deterministic DOM timestamps)."
     required: false
-    default: ""
+    default: "UTC"
   locale:
     description: "Optional BCP-47 locale override (default: auto)."
     required: false
@@ -64,6 +64,22 @@ inputs:
     default: ""
   turso-auth-token:
     description: "Optional Turso auth token used with turso-url."
+    required: false
+    default: ""
+  turso-dom:
+    description: "Persist dom_events rows to Turso (true/false). Defaults to false to avoid redundant writes."
+    required: false
+    default: "false"
+  turso-ignore-volatile-fields:
+    description: "Skip Turso row rewrites when only volatile telemetry fields change (true/false)."
+    required: false
+    default: "false"
+  turso-earthquakes-only:
+    description: "Only persist records with event_type == 'earthquake' to Turso (true/false)."
+    required: false
+    default: "false"
+  turso-min-magnitude:
+    description: "Optional minimum magnitude filter for Turso persistence."
     required: false
     default: ""
   extra-args:
@@ -120,6 +136,10 @@ runs:
         INPUT_TIMEOUT_MS: ${{ inputs.timeout-ms }}
         INPUT_TURSO_URL: ${{ inputs.turso-url }}
         INPUT_TURSO_AUTH_TOKEN: ${{ inputs.turso-auth-token }}
+        INPUT_TURSO_DOM: ${{ inputs.turso-dom }}
+        INPUT_TURSO_IGNORE_VOLATILE_FIELDS: ${{ inputs.turso-ignore-volatile-fields }}
+        INPUT_TURSO_EARTHQUAKES_ONLY: ${{ inputs.turso-earthquakes-only }}
+        INPUT_TURSO_MIN_MAGNITUDE: ${{ inputs.turso-min-magnitude }}
         INPUT_EXTRA_ARGS: ${{ inputs.extra-args }}
         GITHUB_TOKEN: ${{ inputs.github-token }}
       run: |
@@ -145,6 +165,10 @@ runs:
         [[ "${INPUT_HUMANIZE,,}" == "false" ]] && args+=(--no-humanize)
         [[ "${INPUT_DOM,,}" == "false" ]] && args+=(--no-dom)
         [[ "${INPUT_DETAIL,,}" == "false" ]] && args+=(--no-detail)
+        [[ "${INPUT_TURSO_DOM,,}" == "false" ]] && args+=(--no-turso-dom)
+        [[ "${INPUT_TURSO_IGNORE_VOLATILE_FIELDS,,}" == "true" ]] && args+=(--turso-ignore-volatile-fields)
+        [[ "${INPUT_TURSO_EARTHQUAKES_ONLY,,}" == "true" ]] && args+=(--turso-earthquakes-only)
+        [[ -n "${INPUT_TURSO_MIN_MAGNITUDE}" ]] && args+=(--turso-min-magnitude "${INPUT_TURSO_MIN_MAGNITUDE}")
 
         if [[ -n "${INPUT_EXTRA_ARGS}" ]]; then
           while IFS= read -r token; do

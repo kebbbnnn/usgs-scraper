@@ -164,6 +164,30 @@ def build_parser() -> argparse.ArgumentParser:
             "Defaults to TURSO_AUTH_TOKEN when set."
         ),
     )
+    parser.add_argument(
+        "--no-turso-dom",
+        action="store_true",
+        help="Skip persisting dom_events rows to Turso while keeping them in JSON/CSV output.",
+    )
+    parser.add_argument(
+        "--turso-ignore-volatile-fields",
+        action="store_true",
+        help=(
+            "Skip rewriting Turso earthquake rows when only volatile telemetry fields "
+            "(updated_ms, updated_iso, significance, felt, cdi, mmi, nst, dmin, rms, gap) change."
+        ),
+    )
+    parser.add_argument(
+        "--turso-earthquakes-only",
+        action="store_true",
+        help="Only persist records with event_type == 'earthquake' to Turso.",
+    )
+    parser.add_argument(
+        "--turso-min-magnitude",
+        type=float,
+        default=None,
+        help="Only persist records at or above this magnitude to Turso.",
+    )
     return parser
 
 
@@ -187,6 +211,11 @@ def _parse_proxy(raw_proxy: str | None) -> dict[str, str] | None:
 def _resolve_turso_config(
     raw_url: str | None,
     raw_token: str | None,
+    *,
+    persist_dom_events: bool = True,
+    ignore_volatile_fields: bool = False,
+    earthquakes_only: bool = False,
+    min_magnitude: float | None = None,
 ) -> TursoConfig | None:
     url = (raw_url if raw_url is not None else os.environ.get("TURSO_DATABASE_URL") or "").strip()
     token = (raw_token if raw_token is not None else os.environ.get("TURSO_AUTH_TOKEN") or "").strip()
@@ -196,7 +225,14 @@ def _resolve_turso_config(
                 "Turso auth token was provided without --turso-url or TURSO_DATABASE_URL."
             )
         return None
-    return TursoConfig(url=url, auth_token=token or None)
+    return TursoConfig(
+        url=url,
+        auth_token=token or None,
+        persist_dom_events=persist_dom_events,
+        ignore_volatile_fields=ignore_volatile_fields,
+        earthquakes_only=earthquakes_only,
+        min_magnitude=min_magnitude,
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -208,7 +244,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         sources = resolve_sources(args.source)
         feed_map = resolve_feeds_for_sources(sources, raw_feed)
-        turso_config = _resolve_turso_config(args.turso_url, args.turso_auth_token)
+        turso_config = _resolve_turso_config(
+            args.turso_url,
+            args.turso_auth_token,
+            persist_dom_events=not args.no_turso_dom,
+            ignore_volatile_fields=args.turso_ignore_volatile_fields,
+            earthquakes_only=args.turso_earthquakes_only,
+            min_magnitude=args.turso_min_magnitude,
+        )
     except ValueError as exc:
         parser.error(str(exc))
 
@@ -248,18 +291,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             total_eq = sum(s.earthquakes_written for s in summaries)
             total_dom = sum(s.dom_events_written for s in summaries)
             feeds_label = ", ".join(s.feed_id for s in summaries)
+            usage = store.last_usage
             print(
-                f"Saved {total_eq} earthquakes "
-                f"(DOM observed: {total_dom}) to Turso "
-                f"(feeds: {feeds_label})",
+                f"Saved {total_eq} earthquakes and {total_dom} DOM events to Turso "
+                f"(feeds: {feeds_label}; rows_read: {usage.rows_read}, rows_written: {usage.rows_written})",
                 file=sys.stderr,
             )
         else:
             summary = store.save_result(result)
+            usage = store.last_usage
             print(
-                f"Saved {summary.earthquakes_written} earthquakes "
-                f"(DOM observed: {summary.dom_events_written}) to Turso "
-                f"(feed: {summary.feed_id})",
+                f"Saved {summary.earthquakes_written} earthquakes and {summary.dom_events_written} DOM events to Turso "
+                f"(feed: {summary.feed_id}; rows_read: {usage.rows_read}, rows_written: {usage.rows_written})",
                 file=sys.stderr,
             )
 

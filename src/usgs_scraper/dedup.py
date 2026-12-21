@@ -15,6 +15,21 @@ CROSS_SOURCE_TIME_WINDOW_MS = 120_000
 CROSS_SOURCE_MAX_DISTANCE_KM = 75.0
 CROSS_SOURCE_MAX_MAG_DIFF = 1.5
 BULLETIN_REVISION_MAX_DISTANCE_KM = 50.0
+VOLATILE_TELEMETRY_FIELDS: frozenset[str] = frozenset(
+    {
+        "updated_ms",
+        "updated_iso",
+        "significance",
+        "felt",
+        "cdi",
+        "mmi",
+        "nst",
+        "dmin",
+        "rms",
+        "gap",
+    }
+)
+_CSV_SET_FIELDS: frozenset[str] = frozenset({"ids", "sources", "types"})
 
 _EARTH_RADIUS_KM = 6371.0
 _KM_PER_DEG_LAT = 111.0
@@ -187,14 +202,31 @@ def _normalize_sql_value(value: object) -> object:
     return value
 
 
-def _records_equal(left: EarthquakeRecord, right: EarthquakeRecord) -> bool:
+def _csv_tokens_equal(left: str | None, right: str | None) -> bool:
+    return frozenset(parse_csv_tokens(left)) == frozenset(parse_csv_tokens(right))
+
+
+def _records_equal(
+    left: EarthquakeRecord,
+    right: EarthquakeRecord,
+    *,
+    ignore_fields: frozenset[str] = frozenset(),
+) -> bool:
     if left == right:
         return True
-    return all(
-        _normalize_sql_value(getattr(left, field.name))
-        == _normalize_sql_value(getattr(right, field.name))
-        for field in fields(left)
-    )
+    for field in fields(left):
+        name = field.name
+        if name in ignore_fields:
+            continue
+        left_val = getattr(left, name)
+        right_val = getattr(right, name)
+        if name in _CSV_SET_FIELDS:
+            if not _csv_tokens_equal(left_val, right_val):
+                return False
+            continue
+        if _normalize_sql_value(left_val) != _normalize_sql_value(right_val):
+            return False
+    return True
 
 
 def _known_ids(record: EarthquakeRecord) -> set[str]:
@@ -501,6 +533,8 @@ def _match_incoming_to_existing_cross_source(
 def reconcile_with_existing(
     incoming: Sequence[TaggedRecord],
     existing: Sequence[EarthquakeRecord],
+    *,
+    ignore_fields: frozenset[str] = frozenset(),
 ) -> ReconcilePlan:
     """Reconcile deduplicated incoming records against existing database records."""
     if not incoming:
@@ -553,7 +587,11 @@ def reconcile_with_existing(
             superseded_before = len(superseded_ids)
             merged = _collect_superseded_aliases(merge_earthquake_records(inc_rec, ex_rec))
             has_superseded = len(superseded_ids) > superseded_before
-            if has_superseded or not _records_equal(merged, ex_rec):
+            if has_superseded or not _records_equal(
+                merged,
+                ex_rec,
+                ignore_fields=ignore_fields,
+            ):
                 records_to_upsert.append(TaggedRecord(record=merged, owner_index=item.owner_index))
             continue
 
@@ -568,7 +606,10 @@ def reconcile_with_existing(
 
         # Existing DB record is at least as authoritative as the duplicate incoming record.
         merged_existing = _collect_superseded_aliases(merge_earthquake_records(ex_rec, inc_rec))
-        if merged_existing.ids != ex_rec.ids or merged_existing.sources != ex_rec.sources:
+        if not (
+            _csv_tokens_equal(merged_existing.ids, ex_rec.ids)
+            and _csv_tokens_equal(merged_existing.sources, ex_rec.sources)
+        ):
             existing_updates.append((ex_rec.id, merged_existing.ids, merged_existing.sources))
 
     return ReconcilePlan(

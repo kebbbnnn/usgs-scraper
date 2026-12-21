@@ -12,6 +12,7 @@ from usgs_scraper.models import (
     MultiScrapeResult,
     ScrapeResult,
 )
+from usgs_scraper.turso import TursoUsageStats
 
 
 def test_parse_proxy_handles_none_and_plain_server() -> None:
@@ -38,6 +39,10 @@ def test_build_parser_defaults() -> None:
     assert args.no_detail is False
     assert args.turso_url is None
     assert args.turso_auth_token is None
+    assert args.no_turso_dom is False
+    assert args.turso_ignore_volatile_fields is False
+    assert args.turso_earthquakes_only is False
+    assert args.turso_min_magnitude is None
 
 
 def test_cli_main_dispatches_phivolcs_source_and_validates_feeds(
@@ -129,6 +134,7 @@ def test_cli_main_scrapes_multiple_sources_in_one_go_and_saves_to_turso(
     class FakeStore:
         def __init__(self, config: cli.TursoConfig) -> None:
             self.config = config
+            self.last_usage = TursoUsageStats(rows_read=14, rows_written=2)
 
         def save_results(self, results: tuple[ScrapeResult, ...]) -> tuple[object, ...]:
             saved_batches.append(tuple(results))
@@ -176,6 +182,8 @@ def test_cli_main_scrapes_multiple_sources_in_one_go_and_saves_to_turso(
     assert payload["sources"] == ["usgs", "phivolcs"]
     assert len(payload["feeds"]) == 2
     assert "feeds: 4.5_week, phivolcs_2026_11" in captured.err
+    assert "0 DOM events" in captured.err
+    assert "rows_read: 14, rows_written: 2" in captured.err
 
     with pytest.raises(SystemExit):
         cli.main(["--source", "all", "--feed", "2.5_day"])
@@ -195,10 +203,21 @@ def test_resolve_turso_config_reads_env_and_cli_overrides(
     assert from_env.url == "libsql://env-db.turso.io"
     assert from_env.auth_token == "env-token"
 
-    overridden = _resolve_turso_config("https://cli-db.turso.io", "cli-token")
+    overridden = _resolve_turso_config(
+        "https://cli-db.turso.io",
+        "cli-token",
+        persist_dom_events=False,
+        ignore_volatile_fields=True,
+        earthquakes_only=True,
+        min_magnitude=3.5,
+    )
     assert overridden is not None
     assert overridden.url == "https://cli-db.turso.io"
     assert overridden.auth_token == "cli-token"
+    assert overridden.persist_dom_events is False
+    assert overridden.ignore_volatile_fields is True
+    assert overridden.earthquakes_only is True
+    assert overridden.min_magnitude == 3.5
 
 
 def test_resolve_turso_config_rejects_token_without_url(
@@ -214,7 +233,7 @@ def test_cli_main_saves_scraped_result_to_turso(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    saved_results: list[tuple[str, str | None, ScrapeResult]] = []
+    saved_results: list[tuple[cli.TursoConfig, ScrapeResult]] = []
 
     sample_result = ScrapeResult(
         source_url="https://earthquake.usgs.gov/earthquakes/map/",
@@ -281,9 +300,10 @@ def test_cli_main_saves_scraped_result_to_turso(
     class FakeStore:
         def __init__(self, config: cli.TursoConfig) -> None:
             self.config = config
+            self.last_usage = TursoUsageStats(rows_read=9, rows_written=2)
 
         def save_result(self, result: ScrapeResult) -> object:
-            saved_results.append((self.config.url, self.config.auth_token, result))
+            saved_results.append((self.config, result))
             return type(
                 "Summary",
                 (),
@@ -298,14 +318,30 @@ def test_cli_main_saves_scraped_result_to_turso(
     monkeypatch.setattr(cli, "TursoStore", FakeStore)
 
     exit_code = cli.main(
-        ["--turso-url", "libsql://demo.turso.io", "--turso-auth-token", "tok"]
+        [
+            "--turso-url",
+            "libsql://demo.turso.io",
+            "--turso-auth-token",
+            "tok",
+            "--no-turso-dom",
+            "--turso-ignore-volatile-fields",
+            "--turso-earthquakes-only",
+            "--turso-min-magnitude",
+            "2.5",
+        ]
     )
     assert exit_code == 0
     assert len(saved_results) == 1
-    assert saved_results[0][0] == "libsql://demo.turso.io"
-    assert saved_results[0][1] == "tok"
-    assert saved_results[0][2] is sample_result
+    cfg, saved = saved_results[0]
+    assert cfg.url == "libsql://demo.turso.io"
+    assert cfg.auth_token == "tok"
+    assert cfg.persist_dom_events is False
+    assert cfg.ignore_volatile_fields is True
+    assert cfg.earthquakes_only is True
+    assert cfg.min_magnitude == 2.5
+    assert saved is sample_result
 
     captured = capsys.readouterr()
     assert json.loads(captured.out)["count"] == 1
-    assert "Saved 1 earthquakes" in captured.err
+    assert "Saved 1 earthquakes and 0 DOM events to Turso" in captured.err
+    assert "rows_read: 9, rows_written: 2" in captured.err

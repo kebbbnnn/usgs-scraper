@@ -122,6 +122,10 @@ uv run usgs-scraper --feed 2.5_day --seed 42 --output output/earthquakes.json
 - `--headed`, `--no-humanize`, `--no-dom`, `--no-detail`, `--timeout-ms`
 - `--turso-url`: Turso (`turso.tech`) database URL (`libsql://...` or `https://...`); defaults to `TURSO_DATABASE_URL`
 - `--turso-auth-token`: Turso auth token; defaults to `TURSO_AUTH_TOKEN`
+- `--no-turso-dom`: skip persisting `dom_events` rows to Turso while keeping them in JSON/CSV output
+- `--turso-ignore-volatile-fields`: skip rewriting Turso `earthquakes` rows when only volatile telemetry fields (`updated_ms`, `updated_iso`, `significance`, `felt`, `cdi`, `mmi`, `nst`, `dmin`, `rms`, `gap`) change
+- `--turso-earthquakes-only`: only persist records with `event_type == "earthquake"` to Turso
+- `--turso-min-magnitude`: only persist records at or above this magnitude to Turso
 
 ## Saving to Turso (`turso.tech`)
 
@@ -141,10 +145,41 @@ TURSO_AUTH_TOKEN="your-auth-token" \
 ./scripts/run-docker.sh --feed 2.5_day
 ```
 
-Three tables are created automatically if missing, using `ON CONFLICT ... DO UPDATE` plus cross-source/bulletin deduplication (reconciling overlapping USGS and PHIVOLCS events and superseded PHIVOLCS bulletin revisions while merging `ids` and `sources` provenance):
-- `earthquakes` (primary key: `id`)
-- `scrape_feeds` (primary key: `feed_id`)
+Three tables are created automatically if missing (`dom_events` is skipped when `--no-turso-dom` / `turso-dom: "false"` is set), using feed-level `content_hash` + `metadata_generated_ms` short-circuiting, Python-side diffing, set-based CSV token comparisons, and `ON CONFLICT ... DO UPDATE` plus cross-source/bulletin deduplication:
+- `earthquakes` (primary key: `id`, indexed on `time_ms DESC` and `magnitude DESC`; legacy `idx_earthquakes_feed_id` is dropped automatically if present)
+- `scrape_feeds` (primary key: `feed_id`, includes `content_hash`)
 - `dom_events` (primary key: `(feed_id, title, time_text)`)
+
+### Minimizing Turso writes in GitHub Actions
+
+Use a `concurrency:` lock, deterministic `UTC` timezone, right-sized feed/schedule (`2.5_day` every 15 min rather than `*_month` every minute), and avoid blind retry loops on `TursoError` (Turso bills `rows_written` even on aborted/rolled-back transactions):
+
+```yaml
+concurrency:
+  group: usgs-scraper-turso
+  cancel-in-progress: false
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: <owner>/usgs-scraper@main
+        with:
+          source: all
+          feed: "usgs:2.5_day,phivolcs:latest"
+          timezone: "UTC"
+          turso-dom: "false"
+          turso-ignore-volatile-fields: "true"
+          turso-earthquakes-only: "true"
+          turso-url: ${{ secrets.TURSO_DATABASE_URL }}
+          turso-auth-token: ${{ secrets.TURSO_AUTH_TOKEN }}
+```
+
+Check the `rows_read` / `rows_written` line printed to stderr on every run to verify actual server-side Turso metering.
 
 ## Tests
 
