@@ -1,6 +1,9 @@
 """Unit tests for cross-source and multi-feed earthquake deduplication."""
 from __future__ import annotations
 
+from dataclasses import replace
+import math
+
 from usgs_scraper.dedup import (
     TaggedRecord,
     are_same_phivolcs_bulletin,
@@ -276,3 +279,44 @@ def test_reconcile_with_existing_cleans_up_legacy_duplicate_rows() -> None:
     )
     assert len(plan.records_to_upsert) == 1
     assert plan.superseded_ids == ("phivolcs_2026_1207_122228_B3F",)
+
+
+def test_reconcile_with_existing_skips_unchanged_records() -> None:
+    existing = _eq(
+        "us6000ug9i",
+        net="us",
+        mag=4.6,
+        ids=",us6000ug9i,phivolcs_2026_1207_122228_B3F,",
+        sources=",us,phivolcs,",
+    )
+    incoming_same = _eq("us6000ug9i", net="us", mag=4.6)
+
+    plan = reconcile_with_existing(
+        incoming=[TaggedRecord(record=incoming_same, owner_index=0)],
+        existing=[existing],
+    )
+    assert plan.records_to_upsert == ()
+    assert plan.existing_updates == ()
+    assert plan.superseded_ids == ()
+
+
+def test_reconcile_with_existing_treats_non_finite_float_as_equal_to_none() -> None:
+    existing = _eq("us-nan", net="us", mag=None)
+    incoming_nan = replace(existing, magnitude=math.nan)
+
+    plan = reconcile_with_existing(
+        incoming=[TaggedRecord(record=incoming_nan, owner_index=0)],
+        existing=[existing],
+    )
+    assert plan.records_to_upsert == ()
+
+
+def test_reconcile_with_existing_upserts_modified_record() -> None:
+    existing = _eq("us-rev", net="us", mag=4.1, updated_ms=100)
+    incoming_updated = _eq("us-rev", net="us", mag=4.6, updated_ms=200)
+
+    plan = reconcile_with_existing(
+        incoming=[TaggedRecord(record=incoming_updated, owner_index=0)],
+        existing=[existing],
+    )
+    assert [item.record.id for item in plan.records_to_upsert] == ["us-rev"]

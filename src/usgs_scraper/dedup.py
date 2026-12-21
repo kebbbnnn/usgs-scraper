@@ -5,7 +5,7 @@ import math
 import re
 from bisect import bisect_left
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -178,6 +178,22 @@ def merge_earthquake_records(
         depth_km=primary.depth_km if primary.depth_km is not None else secondary.depth_km,
         ids=_merge_provenance_ids(primary, secondary),
         sources=_merge_provenance_sources(primary, secondary),
+    )
+
+
+def _normalize_sql_value(value: object) -> object:
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
+def _records_equal(left: EarthquakeRecord, right: EarthquakeRecord) -> bool:
+    if left == right:
+        return True
+    return all(
+        _normalize_sql_value(getattr(left, field.name))
+        == _normalize_sql_value(getattr(right, field.name))
+        for field in fields(left)
     )
 
 
@@ -534,8 +550,11 @@ def reconcile_with_existing(
         inc_rec = item.record
 
         if inc_rec.id == ex_rec.id:
+            superseded_before = len(superseded_ids)
             merged = _collect_superseded_aliases(merge_earthquake_records(inc_rec, ex_rec))
-            records_to_upsert.append(TaggedRecord(record=merged, owner_index=item.owner_index))
+            has_superseded = len(superseded_ids) > superseded_before
+            if has_superseded or not _records_equal(merged, ex_rec):
+                records_to_upsert.append(TaggedRecord(record=merged, owner_index=item.owner_index))
             continue
 
         if record_priority(inc_rec) > record_priority(ex_rec):

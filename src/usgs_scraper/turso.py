@@ -34,79 +34,103 @@ _SCHEME_MAP: dict[str, str] = {
     "ws": "http",
 }
 
-_SCHEMA_STATEMENTS: tuple[str, ...] = (
-    """
-    CREATE TABLE IF NOT EXISTS scrape_feeds (
-        feed_id TEXT PRIMARY KEY,
-        source_url TEXT NOT NULL,
-        feed_url TEXT NOT NULL,
-        scraped_at_iso TEXT NOT NULL,
-        seed INTEGER NOT NULL,
-        count INTEGER NOT NULL,
-        dom_observed_count INTEGER NOT NULL,
-        metadata_title TEXT,
-        metadata_url TEXT,
-        metadata_api TEXT,
-        metadata_status INTEGER,
-        metadata_count INTEGER,
-        metadata_generated_ms INTEGER,
-        metadata_generated_iso TEXT,
-        metadata_bbox_json TEXT,
-        selected_detail_json TEXT
-    )
-    """.strip(),
-    """
-    CREATE TABLE IF NOT EXISTS earthquakes (
-        id TEXT PRIMARY KEY,
-        title TEXT NOT NULL,
-        place TEXT,
-        magnitude REAL,
-        mag_type TEXT,
-        time_ms INTEGER,
-        time_iso TEXT,
-        updated_ms INTEGER,
-        updated_iso TEXT,
-        longitude REAL,
-        latitude REAL,
-        depth_km REAL,
-        url TEXT,
-        detail_url TEXT,
-        status TEXT,
-        tsunami INTEGER,
-        significance INTEGER,
-        felt INTEGER,
-        cdi REAL,
-        mmi REAL,
-        alert TEXT,
-        net TEXT,
-        code TEXT,
-        ids TEXT,
-        sources TEXT,
-        types TEXT,
-        nst INTEGER,
-        dmin REAL,
-        rms REAL,
-        gap REAL,
-        event_type TEXT,
-        feed_id TEXT NOT NULL,
-        scraped_at_iso TEXT NOT NULL
-    )
-    """.strip(),
-    "CREATE INDEX IF NOT EXISTS idx_earthquakes_time_ms ON earthquakes (time_ms DESC)",
-    "CREATE INDEX IF NOT EXISTS idx_earthquakes_magnitude ON earthquakes (magnitude DESC)",
-    "CREATE INDEX IF NOT EXISTS idx_earthquakes_feed_id ON earthquakes (feed_id)",
-    """
-    CREATE TABLE IF NOT EXISTS dom_events (
-        feed_id TEXT NOT NULL,
-        title TEXT NOT NULL,
-        time_text TEXT NOT NULL,
-        callout TEXT NOT NULL,
-        aside TEXT NOT NULL,
-        is_significant INTEGER NOT NULL,
-        scraped_at_iso TEXT NOT NULL,
-        PRIMARY KEY (feed_id, title, time_text)
-    )
-    """.strip(),
+_SCHEMA_OBJECTS: tuple[tuple[str, str, str], ...] = (
+    (
+        "table",
+        "scrape_feeds",
+        """
+        CREATE TABLE IF NOT EXISTS scrape_feeds (
+            feed_id TEXT PRIMARY KEY,
+            source_url TEXT NOT NULL,
+            feed_url TEXT NOT NULL,
+            scraped_at_iso TEXT NOT NULL,
+            seed INTEGER NOT NULL,
+            count INTEGER NOT NULL,
+            dom_observed_count INTEGER NOT NULL,
+            metadata_title TEXT,
+            metadata_url TEXT,
+            metadata_api TEXT,
+            metadata_status INTEGER,
+            metadata_count INTEGER,
+            metadata_generated_ms INTEGER,
+            metadata_generated_iso TEXT,
+            metadata_bbox_json TEXT,
+            selected_detail_json TEXT
+        )
+        """.strip(),
+    ),
+    (
+        "table",
+        "earthquakes",
+        """
+        CREATE TABLE IF NOT EXISTS earthquakes (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            place TEXT,
+            magnitude REAL,
+            mag_type TEXT,
+            time_ms INTEGER,
+            time_iso TEXT,
+            updated_ms INTEGER,
+            updated_iso TEXT,
+            longitude REAL,
+            latitude REAL,
+            depth_km REAL,
+            url TEXT,
+            detail_url TEXT,
+            status TEXT,
+            tsunami INTEGER,
+            significance INTEGER,
+            felt INTEGER,
+            cdi REAL,
+            mmi REAL,
+            alert TEXT,
+            net TEXT,
+            code TEXT,
+            ids TEXT,
+            sources TEXT,
+            types TEXT,
+            nst INTEGER,
+            dmin REAL,
+            rms REAL,
+            gap REAL,
+            event_type TEXT,
+            feed_id TEXT NOT NULL,
+            scraped_at_iso TEXT NOT NULL
+        )
+        """.strip(),
+    ),
+    (
+        "index",
+        "idx_earthquakes_time_ms",
+        "CREATE INDEX IF NOT EXISTS idx_earthquakes_time_ms ON earthquakes (time_ms DESC)",
+    ),
+    (
+        "index",
+        "idx_earthquakes_magnitude",
+        "CREATE INDEX IF NOT EXISTS idx_earthquakes_magnitude ON earthquakes (magnitude DESC)",
+    ),
+    (
+        "index",
+        "idx_earthquakes_feed_id",
+        "CREATE INDEX IF NOT EXISTS idx_earthquakes_feed_id ON earthquakes (feed_id)",
+    ),
+    (
+        "table",
+        "dom_events",
+        """
+        CREATE TABLE IF NOT EXISTS dom_events (
+            feed_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            time_text TEXT NOT NULL,
+            callout TEXT NOT NULL,
+            aside TEXT NOT NULL,
+            is_significant INTEGER NOT NULL,
+            scraped_at_iso TEXT NOT NULL,
+            PRIMARY KEY (feed_id, title, time_text)
+        )
+        """.strip(),
+    ),
 )
 
 _FEED_COLUMNS: tuple[str, ...] = (
@@ -243,6 +267,8 @@ def _build_upsert_sql(
     columns: tuple[str, ...],
     conflict_columns: tuple[str, ...],
     row_count: int,
+    *,
+    where_changed_columns: tuple[str, ...] = (),
 ) -> str:
     if row_count <= 0:
         raise ValueError("row_count must be positive when building an upsert statement.")
@@ -253,9 +279,15 @@ def _build_upsert_sql(
     )
     col_list = ", ".join(columns)
     conflict_list = ", ".join(conflict_columns)
+    where_clause = ""
+    if where_changed_columns:
+        diff_checks = " OR ".join(
+            f"{table}.{col} IS NOT excluded.{col}" for col in where_changed_columns
+        )
+        where_clause = f" WHERE {diff_checks}"
     return (
         f"INSERT INTO {table} ({col_list}) VALUES {values_clause} "
-        f"ON CONFLICT({conflict_list}) DO UPDATE SET {update_assignments}"
+        f"ON CONFLICT({conflict_list}) DO UPDATE SET {update_assignments}{where_clause}"
     )
 
 
@@ -422,13 +454,20 @@ def _build_upsert_statements(
     conflict_columns: tuple[str, ...],
     rows: Sequence[tuple[Any, ...]],
     batch_size: int,
+    where_changed_columns: tuple[str, ...] = (),
 ) -> list[tuple[str, list[Any]]]:
     if not rows:
         return []
     safe_batch = max(1, min(batch_size, _SQLITE_SAFE_BIND_PARAMS // len(columns)))
     statements: list[tuple[str, list[Any]]] = []
     for chunk in _chunked(rows, safe_batch):
-        sql = _build_upsert_sql(table, columns, conflict_columns, len(chunk))
+        sql = _build_upsert_sql(
+            table,
+            columns,
+            conflict_columns,
+            len(chunk),
+            where_changed_columns=where_changed_columns,
+        )
         args = [value for row in chunk for value in row]
         statements.append((sql, args))
     return statements
@@ -462,8 +501,29 @@ class TursoStore:
 
     def ensure_schema(self) -> None:
         """Create required tables and indexes if they do not already exist."""
-        statements = [(sql, []) for sql in _SCHEMA_STATEMENTS]
-        self._execute_pipeline(statements)
+        placeholders = ", ".join("?" for _ in _SCHEMA_OBJECTS)
+        names = [name for _, name, _ in _SCHEMA_OBJECTS]
+        results = self._execute_pipeline(
+            [
+                (
+                    f"SELECT type, name FROM sqlite_master "
+                    f"WHERE type IN ('table', 'index') AND name IN ({placeholders})",
+                    names,
+                )
+            ]
+        )
+        existing = {
+            (str(row[0]), str(row[1]))
+            for row in _extract_hrana_rows(results[0])
+            if len(row) == 2
+        }
+        missing = [
+            (sql, [])
+            for obj_type, name, sql in _SCHEMA_OBJECTS
+            if (obj_type, name) not in existing
+        ]
+        if missing:
+            self._execute_pipeline(missing)
 
     def save_result(self, result: ScrapeResult) -> TursoSaveSummary:
         """Ensure schema and upsert feed metadata, earthquakes, and DOM events."""
@@ -554,6 +614,7 @@ class TursoStore:
                 conflict_columns=("feed_id", "title", "time_text"),
                 rows=dom_rows,
                 batch_size=self._config.batch_size,
+                where_changed_columns=("callout", "aside", "is_significant"),
             ):
                 statements.append((sql, args, False))
 
